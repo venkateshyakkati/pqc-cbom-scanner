@@ -5,7 +5,8 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use x509_parser::parse_x509_certificate;
 
-/// Connects to a live TLS endpoint (e.g. "example.com:443") and inspects its handshake & leaf cert
+/// Connects to a live TLS endpoint (e.g. "cloudflare.com:443") and inspects
+/// its TLS version, post-quantum key exchange, and leaf certificate.
 pub fn scan_endpoint(target: &str) -> Vec<CryptoFinding> {
     let mut findings = Vec::new();
 
@@ -15,12 +16,11 @@ pub fn scan_endpoint(target: &str) -> Vec<CryptoFinding> {
         None => (target, 443),
     };
 
-    // Build a rustls client using Mozilla's root certificates
+    // Build a rustls client using aws-lc-rs (supports X25519MLKEM768 by default)
     let root_store = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = match ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
     {
@@ -65,7 +65,7 @@ pub fn scan_endpoint(target: &str) -> Vec<CryptoFinding> {
         }
     }
 
-    // 1. Report negotiated TLS version & cipher suite
+    // 1. Check negotiated TLS version, cipher suite, and Post-Quantum Key Exchange
     let tls_version = conn
         .protocol_version()
         .map(|v| format!("{:?}", v))
@@ -76,17 +76,26 @@ pub fn scan_endpoint(target: &str) -> Vec<CryptoFinding> {
         .map(|c| format!("{:?}", c.suite()))
         .unwrap_or_else(|| "Unknown".to_string());
 
-    let tls_risk = if tls_version.contains("TLSv1_3") {
-        "INFO (TLS 1.3 Active - Verify Hybrid PQC Key Exchange)"
+    let kx_group = conn
+        .negotiated_key_exchange_group()
+        .map(|g| format!("{:?}", g.name()))
+        .unwrap_or_else(|| "Unknown".to_string());
+
+    let is_pqc_kx = kx_group.to_uppercase().contains("MLKEM");
+
+    let kx_risk = if is_pqc_kx {
+        "SAFE (Post-Quantum Hybrid Key Exchange Active)"
+    } else if tls_version.contains("TLSv1_3") {
+        "HIGH (TLS 1.3 Classical Key Exchange - No ML-KEM)"
     } else {
         "HIGH (Legacy TLS - Upgrade to TLS 1.3 + Hybrid ML-KEM)"
     };
 
     findings.push(CryptoFinding {
         file_path: format!("tls://{}:{}", host, port),
-        asset_type: "Live TLS Endpoint".to_string(),
-        algorithm: format!("{} / {}", tls_version, cipher),
-        risk_level: tls_risk.to_string(),
+        asset_type: "Live TLS Key Exchange".to_string(),
+        algorithm: format!("{} / {} / {}", tls_version, kx_group, cipher),
+        risk_level: kx_risk.to_string(),
         details: format!("Negotiated handshake with {}:{}", host, port),
     });
 
