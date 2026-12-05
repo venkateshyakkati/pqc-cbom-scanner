@@ -1,6 +1,8 @@
 mod cbom;
 mod cert_scanner;
 mod code_scanner;
+mod config_scanner;
+mod dep_scanner;
 mod report;
 mod tls_scanner;
 
@@ -58,6 +60,10 @@ fn main() {
 
                 let findings = if cert_scanner::is_cert_or_key_file(path) {
                     cert_scanner::scan_file(path)
+                } else if dep_scanner::is_dependency_file(path) {
+                    dep_scanner::scan_file(path)
+                } else if config_scanner::is_config_file(path) {
+                    config_scanner::scan_file(path)
                 } else if code_scanner::is_source_code_file(path) {
                     code_scanner::scan_file(path)
                 } else {
