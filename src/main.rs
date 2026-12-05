@@ -1,6 +1,7 @@
 mod cbom;
 mod cert_scanner;
 mod code_scanner;
+mod report;
 
 use clap::Parser;
 use ignore::WalkBuilder;
@@ -17,6 +18,10 @@ struct Cli {
     /// Output path for the CycloneDX 1.6 CBOM JSON file
     #[arg(short, long, default_value = "cbom.json")]
     output: PathBuf,
+
+    /// Output path for the Executive HTML/PDF Readiness Report
+    #[arg(short, long, default_value = "pqc-report.html")]
+    report: PathBuf,
 }
 
 fn main() {
@@ -60,5 +65,10 @@ fn main() {
     match cbom::write_cbom(&all_findings, &cli.output) {
         Ok(_) => println!("CycloneDX 1.6 CBOM saved to: {}", cli.output.display()),
         Err(err) => eprintln!("Error exporting CBOM: {}", err),
+    }
+
+    match report::write_html_report(&all_findings, &cli.path, files_scanned, &cli.report) {
+        Ok(_) => println!("Executive HTML report saved to: {}", cli.report.display()),
+        Err(err) => eprintln!("Error exporting HTML report: {}", err),
     }
 }
