@@ -7,6 +7,7 @@ mod tls_scanner;
 use clap::Parser;
 use ignore::WalkBuilder;
 use std::path::PathBuf;
+use std::process;
 
 /// Offline-first Post-Quantum Cryptography (PQC) CBOM Scanner
 #[derive(Parser, Debug)]
@@ -35,6 +36,10 @@ struct Cli {
     /// Optional path to a local PNG, JPG, or SVG logo to embed in the HTML/PDF report
     #[arg(long)]
     logo: Option<PathBuf>,
+
+    /// Exit with status code 1 if any HIGH or CRITICAL findings are detected (for CI/CD pipelines)
+    #[arg(long, default_value_t = false)]
+    fail_on_high: bool,
 }
 
 fn main() {
@@ -104,5 +109,17 @@ fn main() {
     ) {
         Ok(_) => println!("Executive HTML report saved to: {}", cli.report.display()),
         Err(err) => eprintln!("Error exporting HTML report: {}", err),
+    }
+
+    // 3. CI/CD Gate: Fail the pipeline if HIGH or CRITICAL risks exist
+    if cli.fail_on_high {
+        let has_blocking_risk = all_findings
+            .iter()
+            .any(|f| f.risk_level.contains("HIGH") || f.risk_level.contains("CRITICAL"));
+
+        if has_blocking_risk {
+            eprintln!("\n[CI GATE FAILED] HIGH or CRITICAL cryptographic risks detected.");
+            process::exit(1);
+        }
     }
 }
