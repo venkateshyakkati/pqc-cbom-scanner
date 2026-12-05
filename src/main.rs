@@ -1,3 +1,5 @@
+mod cert_scanner;
+
 use clap::Parser;
 use ignore::WalkBuilder;
 use std::path::PathBuf;
@@ -12,28 +14,35 @@ struct Cli {
 }
 
 fn main() {
-    // 1. Read the arguments typed by the user in the terminal
     let cli = Cli::parse();
+    println!("Scanning target: {}\n", cli.path.display());
 
-    println!("Scanning target: {}", cli.path.display());
+    let mut files_scanned = 0;
+    let mut total_findings = 0;
 
-    let mut file_count = 0;
-
-    // 2. Walk the folder while respecting .gitignore
     for result in WalkBuilder::new(&cli.path).build() {
-        match result {
-            Ok(entry) => {
-                // Only count actual files, skip folder names
-                if entry.file_type().is_some_and(|ft| ft.is_file()) {
-                    file_count += 1;
-                    println!("  [FILE] {}", entry.path().display());
+        if let Ok(entry) = result {
+            let path = entry.path();
+            if entry.file_type().is_some_and(|ft| ft.is_file()) {
+                files_scanned += 1;
+
+                // If it's a certificate or key file, scan it
+                if cert_scanner::is_cert_or_key_file(path) {
+                    let findings = cert_scanner::scan_file(path);
+                    for f in findings {
+                        total_findings += 1;
+                        println!("[{}] {}", f.risk_level, f.asset_type);
+                        println!("  File:      {}", f.file_path);
+                        println!("  Algorithm: {}", f.algorithm);
+                        println!("  Details:   {}\n", f.details);
+                    }
                 }
-            }
-            Err(err) => {
-                eprintln!("  [ERROR] {}", err);
             }
         }
     }
 
-    println!("\nDone! Total files discovered: {}", file_count);
+    println!(
+        "Scan complete. Files checked: {} | Cryptographic assets found: {}",
+        files_scanned, total_findings
+    );
 }
