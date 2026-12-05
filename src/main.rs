@@ -1,5 +1,6 @@
 mod cbom;
 mod cert_scanner;
+mod code_scanner;
 
 use clap::Parser;
 use ignore::WalkBuilder;
@@ -31,12 +32,20 @@ fn main() {
             if entry.file_type().is_some_and(|ft| ft.is_file()) {
                 files_scanned += 1;
 
-                if cert_scanner::is_cert_or_key_file(path) {
-                    let findings = cert_scanner::scan_file(path);
-                    for f in findings {
-                        println!("[{}] {} -> {}", f.risk_level, f.asset_type, f.file_path);
-                        all_findings.push(f);
-                    }
+                let findings = if cert_scanner::is_cert_or_key_file(path) {
+                    cert_scanner::scan_file(path)
+                } else if code_scanner::is_source_code_file(path) {
+                    code_scanner::scan_file(path)
+                } else {
+                    Vec::new()
+                };
+
+                for f in findings {
+                    println!(
+                        "[{}] {} ({}) -> {} | {}",
+                        f.risk_level, f.asset_type, f.algorithm, f.file_path, f.details
+                    );
+                    all_findings.push(f);
                 }
             }
         }
