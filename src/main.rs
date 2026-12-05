@@ -2,6 +2,7 @@ mod cbom;
 mod cert_scanner;
 mod code_scanner;
 mod report;
+mod tls_scanner;
 
 use clap::Parser;
 use ignore::WalkBuilder;
@@ -15,6 +16,10 @@ struct Cli {
     #[arg(short, long, default_value = ".")]
     path: PathBuf,
 
+    /// Optional live TLS endpoint to probe (e.g., example.com:443)
+    #[arg(short, long)]
+    target: Option<String>,
+
     /// Output path for the CycloneDX 1.6 CBOM JSON file
     #[arg(short, long, default_value = "cbom.json")]
     output: PathBuf,
@@ -26,11 +31,12 @@ struct Cli {
 
 fn main() {
     let cli = Cli::parse();
-    println!("Scanning target: {}\n", cli.path.display());
+    println!("Scanning folder: {}\n", cli.path.display());
 
     let mut files_scanned = 0;
     let mut all_findings = Vec::new();
 
+    // 1. Scan local files (certs, keys, source code)
     for result in WalkBuilder::new(&cli.path).build() {
         if let Ok(entry) = result {
             let path = entry.path();
@@ -53,6 +59,19 @@ fn main() {
                     all_findings.push(f);
                 }
             }
+        }
+    }
+
+    // 2. Optional live TLS endpoint scan
+    if let Some(ref target) = cli.target {
+        println!("\nProbing live TLS endpoint: {}", target);
+        let tls_findings = tls_scanner::scan_endpoint(target);
+        for f in tls_findings {
+            println!(
+                "[{}] {} ({}) -> {} | {}",
+                f.risk_level, f.asset_type, f.algorithm, f.file_path, f.details
+            );
+            all_findings.push(f);
         }
     }
 
