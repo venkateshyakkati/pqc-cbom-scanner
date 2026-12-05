@@ -31,6 +31,10 @@ struct Cli {
     /// Optional agency/company name to white-label the executive HTML/PDF report
     #[arg(long)]
     company_name: Option<String>,
+
+    /// Optional path to a local PNG, JPG, or SVG logo to embed in the HTML/PDF report
+    #[arg(long)]
+    logo: Option<PathBuf>,
 }
 
 fn main() {
@@ -96,6 +100,7 @@ fn main() {
         files_scanned,
         &cli.report,
         cli.company_name.as_deref(),
+        cli.logo.as_deref(),
     ) {
         Ok(_) => println!("Executive HTML report saved to: {}", cli.report.display()),
         Err(err) => eprintln!("Error exporting HTML report: {}", err),

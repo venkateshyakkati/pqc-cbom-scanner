@@ -1,4 +1,5 @@
 use crate::cert_scanner::CryptoFinding;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Utc;
 use std::fs;
 use std::path::Path;
@@ -13,6 +14,38 @@ fn escape_html(input: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// Reads a local image file and returns a self-contained Base64 <img> tag
+fn build_logo_html(logo_path: Option<&Path>) -> String {
+    let path = match logo_path {
+        Some(p) => p,
+        None => return String::new(),
+    };
+
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("  [LOGO WARNING] Could not read logo file {}: {}", path.display(), e);
+            return String::new();
+        }
+    };
+
+    let mime_type = match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) => match ext.to_lowercase().as_str() {
+            "svg" => "image/svg+xml",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            _ => "image/png",
+        },
+        None => "image/png",
+    };
+
+    let encoded = STANDARD.encode(&bytes);
+    format!(
+        r#"<img src="data:{};base64,{}" alt="Company Logo" class="brand-logo" />"#,
+        mime_type, encoded
+    )
+}
+
 /// Generates a self-contained, print-to-PDF ready HTML executive report
 pub fn write_html_report(
     findings: &[CryptoFinding],
@@ -20,6 +53,7 @@ pub fn write_html_report(
     files_scanned: usize,
     output_path: &Path,
     company_name: Option<&str>,
+    logo_path: Option<&Path>,
 ) -> Result<(), String> {
     let mut critical_count = 0;
     let mut high_count = 0;
@@ -46,6 +80,8 @@ pub fn write_html_report(
     };
 
     // White-label branding logic
+    let logo_html = build_logo_html(logo_path);
+
     let (brand_badge, footer_brand) = match company_name {
         Some(name) if !name.trim().is_empty() => {
             let safe_name = escape_html(name.trim());
@@ -106,6 +142,7 @@ pub fn write_html_report(
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #1e293b; background: #f8fafc; margin: 0; padding: 32px; }}
   .container {{ max-width: 1050px; margin: 0 auto; background: #ffffff; padding: 40px; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.06); }}
   .header {{ display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #e2e8f0; padding-bottom: 20px; margin-bottom: 28px; }}
+  .brand-logo {{ max-height: 48px; max-width: 220px; object-fit: contain; display: block; margin-bottom: 12px; }}
   .brand-badge {{ display: inline-block; background: #0f172a; color: #ffffff; font-size: 11px; font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase; padding: 4px 10px; border-radius: 4px; margin-bottom: 10px; }}
   .header h1 {{ margin: 0 0 6px 0; font-size: 26px; color: #0f172a; }}
   .meta {{ font-size: 13px; color: #64748b; line-height: 1.6; }}
@@ -137,6 +174,7 @@ pub fn write_html_report(
 <div class="container">
   <div class="header">
     <div>
+      {logo_html}
       {brand_badge}
       <h1>Post-Quantum Cryptography (PQC) Readiness Report</h1>
       <div class="meta">
@@ -188,6 +226,7 @@ pub fn write_html_report(
 </body>
 </html>"#,
         score_color = score_color,
+        logo_html = logo_html,
         brand_badge = brand_badge,
         target = escape_html(&target_path.display().to_string()),
         timestamp = timestamp,
