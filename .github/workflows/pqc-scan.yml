@@ -1,0 +1,39 @@
+name: PQC Cryptographic Readiness Scan
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  pqc-cbom-scan:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build pqc-cbom-scanner
+        run: cargo build --release
+
+      - name: Run PQC CBOM Scanner (CI Gate)
+        run: |
+          ./target/release/pqc-cbom-scanner \
+            --path . \
+            --output cbom.json \
+            --report pqc-report.html \
+            --fail-on-high
+
+      - name: Upload CBOM and Executive Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pqc-readiness-artifacts
+          path: |
+            cbom.json
+            pqc-report.html
+          retention-days: 30
