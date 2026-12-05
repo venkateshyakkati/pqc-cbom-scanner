@@ -8,6 +8,7 @@ mod tls_scanner;
 
 use clap::Parser;
 use ignore::WalkBuilder;
+use std::fs;
 use std::path::PathBuf;
 use std::process;
 
@@ -22,6 +23,10 @@ struct Cli {
     /// Optional live TLS endpoint to probe (e.g., example.com:443)
     #[arg(short, long)]
     target: Option<String>,
+
+    /// Optional path to a text file containing one live TLS endpoint per line
+    #[arg(long)]
+    targets_file: Option<PathBuf>,
 
     /// Output path for the CycloneDX 1.6 CBOM JSON file
     #[arg(short, long, default_value = "cbom.json")]
@@ -51,7 +56,7 @@ fn main() {
     let mut files_scanned = 0;
     let mut all_findings = Vec::new();
 
-    // 1. Scan local files (certs, keys, source code)
+    // 1. Scan local files (certs, keys, dependencies, configs, source code)
     for result in WalkBuilder::new(&cli.path).build() {
         if let Ok(entry) = result {
             let path = entry.path();
@@ -81,7 +86,7 @@ fn main() {
         }
     }
 
-    // 2. Optional live TLS endpoint scan
+    // 2. Optional single live TLS endpoint scan
     if let Some(ref target) = cli.target {
         println!("\nProbing live TLS endpoint: {}", target);
         let tls_findings = tls_scanner::scan_endpoint(target);
@@ -91,6 +96,30 @@ fn main() {
                 f.risk_level, f.asset_type, f.algorithm, f.file_path, f.details
             );
             all_findings.push(f);
+        }
+    }
+
+    // 3. Optional batch live TLS endpoint scan from a file
+    if let Some(ref targets_path) = cli.targets_file {
+        match fs::read_to_string(targets_path) {
+            Ok(content) => {
+                for line in content.lines() {
+                    let target = line.trim();
+                    if target.is_empty() || target.starts_with('#') {
+                        continue;
+                    }
+                    println!("\nProbing live TLS endpoint: {}", target);
+                    let tls_findings = tls_scanner::scan_endpoint(target);
+                    for f in tls_findings {
+                        println!(
+                            "[{}] {} ({}) -> {} | {}",
+                            f.risk_level, f.asset_type, f.algorithm, f.file_path, f.details
+                        );
+                        all_findings.push(f);
+                    }
+                }
+            }
+            Err(e) => eprintln!("Error reading targets file {}: {}", targets_path.display(), e),
         }
     }
 
@@ -117,7 +146,7 @@ fn main() {
         Err(err) => eprintln!("Error exporting HTML report: {}", err),
     }
 
-    // 3. CI/CD Gate: Fail the pipeline if HIGH or CRITICAL risks exist
+    // 4. CI/CD Gate: Fail the pipeline if HIGH or CRITICAL risks exist
     if cli.fail_on_high {
         let has_blocking_risk = all_findings
             .iter()

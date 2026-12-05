@@ -1,8 +1,9 @@
 use crate::cert_scanner::CryptoFinding;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
+use std::time::Duration;
 use x509_parser::parse_x509_certificate;
 
 /// Connects to a live TLS endpoint (e.g. "cloudflare.com:443") and inspects
@@ -49,13 +50,25 @@ pub fn scan_endpoint(target: &str) -> Vec<CryptoFinding> {
         }
     };
 
-    let mut sock = match TcpStream::connect((host, port)) {
+    // Resolve DNS and connect with a 5-second timeout so dead hosts don't hang batch scans
+    let timeout = Duration::from_secs(5);
+    let addr = match (host, port).to_socket_addrs().ok().and_then(|mut addrs| addrs.next()) {
+        Some(a) => a,
+        None => {
+            eprintln!("  [TLS ERROR] Could not resolve {}:{}", host, port);
+            return findings;
+        }
+    };
+
+    let mut sock = match TcpStream::connect_timeout(&addr, timeout) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("  [TLS ERROR] Could not connect to {}:{}: {}", host, port, e);
             return findings;
         }
     };
+    let _ = sock.set_read_timeout(Some(timeout));
+    let _ = sock.set_write_timeout(Some(timeout));
 
     // Complete the TLS handshake
     while conn.is_handshaking() {
