@@ -3,7 +3,7 @@ use chrono::Utc;
 use std::fs;
 use std::path::Path;
 
-/// Escapes special HTML characters so code snippets don't break the HTML table
+/// Escapes special HTML characters so code snippets or company names don't break the HTML
 fn escape_html(input: &str) -> String {
     input
         .replace('&', "&amp;")
@@ -19,6 +19,7 @@ pub fn write_html_report(
     target_path: &Path,
     files_scanned: usize,
     output_path: &Path,
+    company_name: Option<&str>,
 ) -> Result<(), String> {
     let mut critical_count = 0;
     let mut high_count = 0;
@@ -42,6 +43,21 @@ pub fn write_html_report(
         80..=100 => ("#16a34a", "Good Posture"),
         50..=79 => ("#d97706", "Needs Remediation"),
         _ => ("#dc2626", "High Quantum Risk"),
+    };
+
+    // White-label branding logic
+    let (brand_badge, footer_brand) = match company_name {
+        Some(name) if !name.trim().is_empty() => {
+            let safe_name = escape_html(name.trim());
+            (
+                format!(r#"<div class="brand-badge">Prepared by {}</div>"#, safe_name),
+                format!("Prepared by {}", safe_name),
+            )
+        }
+        _ => (
+            String::new(),
+            "Generated offline by pqc-cbom-scanner".to_string(),
+        ),
     };
 
     // Build table rows for each finding
@@ -90,6 +106,7 @@ pub fn write_html_report(
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #1e293b; background: #f8fafc; margin: 0; padding: 32px; }}
   .container {{ max-width: 1050px; margin: 0 auto; background: #ffffff; padding: 40px; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.06); }}
   .header {{ display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #e2e8f0; padding-bottom: 20px; margin-bottom: 28px; }}
+  .brand-badge {{ display: inline-block; background: #0f172a; color: #ffffff; font-size: 11px; font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase; padding: 4px 10px; border-radius: 4px; margin-bottom: 10px; }}
   .header h1 {{ margin: 0 0 6px 0; font-size: 26px; color: #0f172a; }}
   .meta {{ font-size: 13px; color: #64748b; line-height: 1.6; }}
   .score-box {{ text-align: center; padding: 14px 24px; border-radius: 10px; border: 2px solid {score_color}; min-width: 150px; }}
@@ -120,6 +137,7 @@ pub fn write_html_report(
 <div class="container">
   <div class="header">
     <div>
+      {brand_badge}
       <h1>Post-Quantum Cryptography (PQC) Readiness Report</h1>
       <div class="meta">
         <strong>Target Scanned:</strong> {target}<br>
@@ -165,11 +183,12 @@ pub fn write_html_report(
     </ul>
   </div>
 
-  <div class="footer">Generated offline by pqc-cbom-scanner &bull; Press Ctrl+P to Save as PDF</div>
+  <div class="footer">{footer_brand} &bull; Press Ctrl+P to Save as PDF</div>
 </div>
 </body>
 </html>"#,
         score_color = score_color,
+        brand_badge = brand_badge,
         target = escape_html(&target_path.display().to_string()),
         timestamp = timestamp,
         files_scanned = files_scanned,
@@ -180,6 +199,7 @@ pub fn write_html_report(
         high_count = high_count,
         other_count = other_count,
         rows_html = rows_html,
+        footer_brand = footer_brand,
     );
 
     fs::write(output_path, html)

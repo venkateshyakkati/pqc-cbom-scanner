@@ -27,6 +27,10 @@ struct Cli {
     /// Output path for the Executive HTML/PDF Readiness Report
     #[arg(short, long, default_value = "pqc-report.html")]
     report: PathBuf,
+
+    /// Optional agency/company name to white-label the executive HTML/PDF report
+    #[arg(long)]
+    company_name: Option<String>,
 }
 
 fn main() {
@@ -86,7 +90,13 @@ fn main() {
         Err(err) => eprintln!("Error exporting CBOM: {}", err),
     }
 
-    match report::write_html_report(&all_findings, &cli.path, files_scanned, &cli.report) {
+    match report::write_html_report(
+        &all_findings,
+        &cli.path,
+        files_scanned,
+        &cli.report,
+        cli.company_name.as_deref(),
+    ) {
         Ok(_) => println!("Executive HTML report saved to: {}", cli.report.display()),
         Err(err) => eprintln!("Error exporting HTML report: {}", err),
     }
