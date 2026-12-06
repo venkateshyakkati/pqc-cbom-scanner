@@ -38,12 +38,22 @@ fn get_rules() -> &'static Vec<CodeRule> {
                 .unwrap(),
             },
             CodeRule {
-                rule_id: "CODE-CIPHER-WEAK",
-                algorithm: "DES / 3DES / RC4",
+                rule_id: "CODE-CIPHER-DES",
+                algorithm: "DES / 3DES",
                 primitive: "block-cipher",
                 risk_level: "CRITICAL (Broken Classical)",
                 regex: Regex::new(
-                    r#"(?i)(DES3?\.new\(|ARC4\.new\(|createCipheriv\(['"](?:des|des-ede3|rc4)|getInstance\(['"](?:DES|DESede|RC4)['"/])"#,
+                    r#"(?i)(DES3?\.new\(|createCipheriv\(['"](?:des|des-ede3)|getInstance\(['"](?:DES|DESede)['"/])"#,
+                )
+                .unwrap(),
+            },
+            CodeRule {
+                rule_id: "CODE-CIPHER-RC4",
+                algorithm: "RC4",
+                primitive: "stream-cipher",
+                risk_level: "CRITICAL (Broken Classical)",
+                regex: Regex::new(
+                    r#"(?i)(ARC4\.new\(|createCipheriv\(['"]rc4|getInstance\(['"](?:RC4|ARCFOUR)['"/])"#,
                 )
                 .unwrap(),
             },
@@ -65,12 +75,22 @@ fn get_rules() -> &'static Vec<CodeRule> {
                 .unwrap(),
             },
             CodeRule {
+                rule_id: "CODE-KEX-ECDH",
+                algorithm: "ECDH / X25519",
+                primitive: "key-agree",
+                risk_level: "HIGH (Quantum-Vulnerable)",
+                regex: Regex::new(
+                    r#"(?i)(ring::agreement::(?:X25519|ECDH_)|x25519_dalek::(?:EphemeralSecret|StaticSecret|PublicKey)|createECDH\(|KeyAgreement\.getInstance\(['"]ECDH['"]\))"#,
+                )
+                .unwrap(),
+            },
+            CodeRule {
                 rule_id: "CODE-SIG-ECC",
                 algorithm: "ECC / ECDSA / Ed25519",
                 primitive: "signature",
                 risk_level: "HIGH (Quantum-Vulnerable)",
                 regex: Regex::new(
-                    r#"(?i)(ec\.generate_private_key|ecdsa\.GenerateKey|getInstance\(['"]EC['"]\)|['"]ES(256|384|512)['"]|SECP(?:256|384)R1|Ed25519(?:Private|Public)Key|ed25519\.GenerateKey|ed25519_dalek::(?:SigningKey|VerifyingKey)|ring::signature::(?:ECDSA_|ED25519)|ring::agreement::(?:X25519|ECDH_)|(?:p256|p384|k256)::(?:SecretKey|SigningKey|ecdsa)|openssl::ec::)"#,
+                    r#"(?i)(ec\.generate_private_key|ecdsa\.GenerateKey|getInstance\(['"]EC['"]\)|['"]ES(256|384|512)['"]|SECP(?:256|384)R1|Ed25519(?:Private|Public)Key|ed25519\.GenerateKey|ed25519_dalek::(?:SigningKey|VerifyingKey)|ring::signature::(?:ECDSA_|ED25519)|(?:p256|p384|k256)::(?:SecretKey|SigningKey|ecdsa)|openssl::ec::)"#,
                 )
                 .unwrap(),
             },

@@ -6,16 +6,16 @@ use pqc_cbom_scanner::{
 };
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 /// Offline-first Post-Quantum Cryptography (PQC) CBOM Scanner
 #[derive(Parser, Debug)]
 #[command(name = "pqc-cbom-scanner", version, about)]
 struct Cli {
-    /// Path to the folder or repository to scan
-    #[arg(short, long, default_value = ".")]
-    path: PathBuf,
+    /// Path to the folder or repository to scan (defaults to '.' when no TLS targets are provided; omit with --target/--targets-file for TLS-only mode)
+    #[arg(short, long)]
+    path: Option<PathBuf>,
 
     /// Optional live TLS endpoint to probe (e.g., example.com:443)
     #[arg(short, long)]
@@ -55,79 +55,90 @@ fn print_finding(f: &CryptoFinding) {
 
 fn main() {
     let cli = Cli::parse();
-    println!("Scanning folder: {}\n", cli.path.display());
+
+    let local_scan_path: Option<PathBuf> = match (&cli.path, &cli.target, &cli.targets_file) {
+        (Some(p), _, _) => Some(p.clone()),
+        (None, None, None) => Some(PathBuf::from(".")),
+        (None, _, _) => None,
+    };
 
     let mut files_scanned = 0usize;
     let mut all_findings = Vec::new();
     let mut had_export_or_io_error = false;
 
-    // 1. Scan local files (certs, keys, dependencies, configs, source code)
-    let ignored_dirs = [
-        "venv",
-        ".venv",
-        "env",
-        "node_modules",
-        "target",
-        "dist",
-        "build",
-        "__pycache__",
-        ".git",
-        ".next",
-        "vendor",
-    ];
+    // 1. Optional local filesystem scan (skipped automatically in TLS-only mode)
+    if let Some(ref scan_dir) = local_scan_path {
+        println!("Scanning folder: {}\n", scan_dir.display());
 
-    let walker = WalkBuilder::new(&cli.path)
-        .filter_entry(move |entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            if entry.file_type().is_some_and(|ft| ft.is_dir())
-                && let Some(name) = entry.file_name().to_str()
-                && ignored_dirs.iter().any(|&d| d.eq_ignore_ascii_case(name))
-            {
-                return false;
-            }
-            true
-        })
-        .build();
+        let ignored_dirs = [
+            "venv",
+            ".venv",
+            "env",
+            "node_modules",
+            "target",
+            "dist",
+            "build",
+            "__pycache__",
+            ".git",
+            ".next",
+            "vendor",
+        ];
 
-    for result in walker {
-        match result {
-            Ok(entry) => {
-                let path = entry.path();
-                if entry.file_type().is_some_and(|ft| ft.is_file()) {
-                    files_scanned += 1;
+        let walker = WalkBuilder::new(scan_dir)
+            .filter_entry(move |entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                if entry.file_type().is_some_and(|ft| ft.is_dir())
+                    && let Some(name) = entry.file_name().to_str()
+                    && ignored_dirs.iter().any(|&d| d.eq_ignore_ascii_case(name))
+                {
+                    return false;
+                }
+                true
+            })
+            .build();
 
-                    let findings = if cert_scanner::is_cert_or_key_file(path) {
-                        cert_scanner::scan_file(path)
-                    } else if dep_scanner::is_dependency_file(path) {
-                        dep_scanner::scan_file(path)
-                    } else if config_scanner::is_config_file(path) {
-                        config_scanner::scan_file(path)
-                    } else if code_scanner::is_source_code_file(path) {
-                        code_scanner::scan_file(path)
-                    } else {
-                        Vec::new()
-                    };
+        for result in walker {
+            match result {
+                Ok(entry) => {
+                    let path = entry.path();
+                    if entry.file_type().is_some_and(|ft| ft.is_file()) {
+                        files_scanned += 1;
 
-                    for f in findings {
-                        print_finding(&f);
-                        all_findings.push(f);
+                        let findings = if cert_scanner::is_cert_or_key_file(path) {
+                            cert_scanner::scan_file(path)
+                        } else if dep_scanner::is_dependency_file(path) {
+                            dep_scanner::scan_file(path)
+                        } else if config_scanner::is_config_file(path) {
+                            config_scanner::scan_file(path)
+                        } else if code_scanner::is_source_code_file(path) {
+                            code_scanner::scan_file(path)
+                        } else {
+                            Vec::new()
+                        };
+
+                        for f in findings {
+                            print_finding(&f);
+                            all_findings.push(f);
+                        }
                     }
                 }
-            }
-            Err(err) => {
-                let f = make_scan_error(
-                    cli.path.display().to_string(),
-                    "Filesystem Traversal",
-                    "Directory Traversal Failed",
-                    "directory-walker",
-                    err.to_string(),
-                );
-                print_finding(&f);
-                all_findings.push(f);
+                Err(err) => {
+                    let f = make_scan_error(
+                        scan_dir.display().to_string(),
+                        "Filesystem Traversal",
+                        "Directory Traversal Failed",
+                        "directory-walker",
+                        err.to_string(),
+                    );
+                    print_finding(&f);
+                    all_findings.push(f);
+                }
             }
         }
+    } else {
+        println!("Running in TLS-only mode (local filesystem scan skipped).");
     }
 
     // 2. Optional single live TLS endpoint scan
@@ -180,20 +191,28 @@ fn main() {
         .map(|f| f.asset_id.as_str())
         .collect::<HashSet<_>>()
         .len();
-    let confirmed_count = all_findings
+    let unique_confirmed = all_findings
         .iter()
         .filter(|f| {
             matches!(f.state, AssetState::Observed | AssetState::Configured)
                 && !f.risk_level.starts_with("INFO")
         })
-        .count();
+        .map(|f| f.asset_id.as_str())
+        .collect::<HashSet<_>>()
+        .len();
     let review_count = all_findings
-        .len()
-        .saturating_sub(confirmed_count + inconclusive_count);
+        .iter()
+        .filter(|f| {
+            f.state != AssetState::Inconclusive
+                && f.cbom_kind != CbomAssetKind::ScanError
+                && !(matches!(f.state, AssetState::Observed | AssetState::Configured)
+                    && !f.risk_level.starts_with("INFO"))
+        })
+        .count();
 
     println!(
-        "\nScan complete. Files checked: {} | Unique assets: {} | Confirmed: {} | Review: {} | Inconclusive: {}",
-        files_scanned, unique_assets, confirmed_count, review_count, inconclusive_count
+        "\nScan complete. Files checked: {} | Unique assets: {} | Unique confirmed: {} | Review: {} | Inconclusive: {}",
+        files_scanned, unique_assets, unique_confirmed, review_count, inconclusive_count
     );
 
     if inconclusive_count > 0 {
@@ -211,7 +230,11 @@ fn main() {
         }
     }
 
-    match report::write_html_report(&all_findings, &cli.path, files_scanned, &cli.report) {
+    let report_scope = local_scan_path
+        .as_deref()
+        .unwrap_or_else(|| Path::new("Live TLS Endpoints Only"));
+
+    match report::write_html_report(&all_findings, report_scope, files_scanned, &cli.report) {
         Ok(_) => println!("HTML report saved to: {}", cli.report.display()),
         Err(err) => {
             eprintln!("[ERROR] Failed to export HTML report: {}", err);

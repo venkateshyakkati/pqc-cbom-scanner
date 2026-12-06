@@ -62,9 +62,9 @@ fn get_regexes() -> &'static DepRegexes {
 fn classify_rust_crate(crate_name: &str) -> Option<(&'static str, Confidence, &'static str)> {
     match crate_name.to_lowercase().as_str() {
         "md5" | "md-5" | "sha1" | "sha-1" | "des" | "rc4" => Some((
-            "CRITICAL (Broken Classical Crypto Crate)",
-            Confidence::High,
-            "Implements a broken classical algorithm; verify usage and migrate to SHA-256+ / AES-GCM",
+            "HIGH (Legacy / Broken-Algorithm Dependency — Verify Security Usage)",
+            Confidence::Medium,
+            "Implements a broken classical algorithm; verify whether usage is security-sensitive and migrate to SHA-256+ / AES-GCM",
         )),
         "ml-kem" | "ml-dsa" | "slh-dsa" | "fips203" | "fips204" | "fips205" | "pqcrypto"
         | "pqcrypto-mlkem" | "pqcrypto-mldsa" | "pqcrypto-kyber" | "pqcrypto-dilithium" => Some((
@@ -254,9 +254,9 @@ pub fn scan_file(path: &Path) -> Vec<CryptoFinding> {
                     let ver = Some(cap[2].to_string());
                     let (risk, conf, note) = match pkg.as_str() {
                         "md5" | "sha1" => (
-                            "CRITICAL (Broken Hash Dependency)",
-                            Confidence::High,
-                            "Implements a broken classical hash; verify and migrate to SHA-256+",
+                            "HIGH (Legacy / Broken-Algorithm Dependency — Verify Security Usage)",
+                            Confidence::Medium,
+                            "Implements a broken classical hash; verify whether usage is security-sensitive or non-cryptographic",
                         ),
                         _ => (
                             "INFO (Crypto-Capable Dependency — Inspect Algorithm Usage)",

@@ -1,4 +1,4 @@
-use crate::models::{CbomAssetKind, CryptoFinding};
+use crate::models::{AssetState, CbomAssetKind, Confidence, CryptoFinding};
 use chrono::Utc;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -129,6 +129,29 @@ struct RelatedCryptoMaterialProperties {
     material_type: String,
 }
 
+struct TrackedComponent {
+    component: Component,
+    state: AssetState,
+    confidence: Confidence,
+}
+
+fn state_rank(state: AssetState) -> u8 {
+    match state {
+        AssetState::Observed => 3,
+        AssetState::Configured => 2,
+        AssetState::Discovered => 1,
+        AssetState::Inconclusive => 0,
+    }
+}
+
+fn confidence_rank(confidence: Confidence) -> u8 {
+    match confidence {
+        Confidence::High => 3,
+        Confidence::Medium => 2,
+        Confidence::Low => 1,
+    }
+}
+
 fn infer_file_extension(location: &str) -> Option<String> {
     if location.starts_with("tls://") {
         return None;
@@ -141,7 +164,7 @@ fn infer_file_extension(location: &str) -> Option<String> {
 
 /// Converts scanned findings into a deduplicated, schema-aligned CycloneDX 1.6 CBOM JSON file
 pub fn write_cbom(findings: &[CryptoFinding], output_path: &Path) -> Result<(), String> {
-    let mut components: Vec<Component> = Vec::new();
+    let mut tracked: Vec<TrackedComponent> = Vec::new();
     let mut asset_index: HashMap<String, usize> = HashMap::new();
     let mut metadata_properties: Vec<Property> = Vec::new();
     let mut seen_issues: HashSet<String> = HashSet::new();
@@ -162,18 +185,41 @@ pub fn write_cbom(findings: &[CryptoFinding], output_path: &Path) -> Result<(), 
             continue;
         }
 
-        // Deduplicate components by asset_id and merge unique locations into evidence.occurrences
+        // Deduplicate by asset_id, merging locations and retaining strongest state & confidence
         if let Some(&idx) = asset_index.get(&finding.asset_id) {
-            let comp = &mut components[idx];
-            if !comp
+            let entry = &mut tracked[idx];
+            if !entry
+                .component
                 .evidence
                 .occurrences
                 .iter()
                 .any(|o| o.location == finding.file_path)
             {
-                comp.evidence.occurrences.push(Occurrence {
+                entry.component.evidence.occurrences.push(Occurrence {
                     location: finding.file_path.clone(),
                 });
+            }
+            if state_rank(finding.state) > state_rank(entry.state) {
+                entry.state = finding.state;
+                if let Some(prop) = entry
+                    .component
+                    .properties
+                    .iter_mut()
+                    .find(|p| p.name == "ciphastra:state")
+                {
+                    prop.value = finding.state.as_str().to_string();
+                }
+            }
+            if confidence_rank(finding.confidence) > confidence_rank(entry.confidence) {
+                entry.confidence = finding.confidence;
+                if let Some(prop) = entry
+                    .component
+                    .properties
+                    .iter_mut()
+                    .find(|p| p.name == "ciphastra:confidence")
+                {
+                    prop.value = finding.confidence.as_str().to_string();
+                }
             }
             continue;
         }
@@ -324,24 +370,30 @@ pub fn write_cbom(findings: &[CryptoFinding], output_path: &Path) -> Result<(), 
             _ => "crypto-algo",
         };
 
-        let idx = components.len();
+        let idx = tracked.len();
         asset_index.insert(finding.asset_id.clone(), idx);
 
-        components.push(Component {
-            bom_ref: format!("{}-{}", bom_ref_prefix, asset_counter),
-            component_type,
-            name: finding.algorithm.clone(),
-            version: finding.package_version.clone(),
-            description: format!("{} | {}", finding.asset_type, finding.details),
-            evidence: Evidence {
-                occurrences: vec![Occurrence {
-                    location: finding.file_path.clone(),
-                }],
+        tracked.push(TrackedComponent {
+            component: Component {
+                bom_ref: format!("{}-{}", bom_ref_prefix, asset_counter),
+                component_type,
+                name: finding.algorithm.clone(),
+                version: finding.package_version.clone(),
+                description: format!("{} | {}", finding.asset_type, finding.details),
+                evidence: Evidence {
+                    occurrences: vec![Occurrence {
+                        location: finding.file_path.clone(),
+                    }],
+                },
+                crypto_properties,
+                properties: props,
             },
-            crypto_properties,
-            properties: props,
+            state: finding.state,
+            confidence: finding.confidence,
         });
     }
+
+    let components = tracked.into_iter().map(|t| t.component).collect();
 
     let doc = CbomDocument {
         bom_format: "CycloneDX".to_string(),

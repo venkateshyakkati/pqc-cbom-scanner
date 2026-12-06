@@ -7,7 +7,7 @@ use pqc_cbom_scanner::{
 };
 use serde_json::Value;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -153,7 +153,7 @@ fn test_dep_scanner_extracts_exact_names_and_versions() {
         .iter()
         .find(|f| f.algorithm == "md5")
         .expect("exact package name md5");
-    assert!(md5.risk_level.starts_with("CRITICAL"));
+    assert!(md5.risk_level.starts_with("HIGH"));
 
     let py_findings = dep_scanner::scan_file(&req_txt);
     assert_eq!(py_findings.len(), 2);
@@ -425,7 +425,7 @@ ml-kem = "0.2.1"
     assert!(
         toml_findings
             .iter()
-            .any(|f| f.algorithm == "md-5" && f.risk_level.starts_with("CRITICAL"))
+            .any(|f| f.algorithm == "md-5" && f.risk_level.starts_with("HIGH"))
     );
     assert!(
         toml_findings
@@ -479,4 +479,140 @@ fn test_tls_scanner_rejects_malformed_ports_and_missing_ca_bundle() {
     assert_eq!(missing_ca.len(), 1);
     assert_eq!(missing_ca[0].state, AssetState::Inconclusive);
     assert!(missing_ca[0].risk_level.contains("CA Bundle Load Failed"));
+}
+
+#[test]
+fn test_rc4_stream_cipher_and_x25519_key_agree_classification() {
+    let dir = make_temp_dir("primitives");
+    let rs_file = dir.join("kex.rs");
+    fs::write(
+        &rs_file,
+        r#"
+fn init() {
+    let _ = ring::agreement::X25519;
+}
+"#,
+    )
+    .unwrap();
+
+    let py_file = dir.join("legacy.py");
+    fs::write(&py_file, "cipher = ARC4.new(key)\n").unwrap();
+
+    let rs_findings = code_scanner::scan_file(&rs_file);
+    assert_eq!(rs_findings.len(), 1);
+    assert_eq!(rs_findings[0].primitive.as_deref(), Some("key-agree"));
+    assert_eq!(rs_findings[0].algorithm, "ECDH / X25519");
+
+    let py_findings = code_scanner::scan_file(&py_file);
+    assert_eq!(py_findings.len(), 1);
+    assert_eq!(py_findings[0].primitive.as_deref(), Some("stream-cipher"));
+    assert_eq!(py_findings[0].algorithm, "RC4");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cbom_dedup_upgrades_state_and_confidence() {
+    let dir = make_temp_dir("cbom_upgrade");
+    let cbom_path = dir.join("cbom.json");
+
+    let low_discovered = CryptoFinding {
+        asset_id: "shared:cert:abc".to_string(),
+        file_path: "config/cert.pem".to_string(),
+        asset_type: "Certificate".to_string(),
+        cbom_kind: CbomAssetKind::Certificate,
+        algorithm: "ECC-256".to_string(),
+        package_version: None,
+        primitive: Some("signature".to_string()),
+        oid: None,
+        signature_algorithm: None,
+        key_size_bits: Some(256),
+        key_material_type: None,
+        protocol_type: None,
+        protocol_version: None,
+        cert_subject: Some("CN=example.com".to_string()),
+        cert_issuer: None,
+        cert_serial: None,
+        cert_not_before: None,
+        cert_not_after: None,
+        cert_fingerprint_sha256: None,
+        nist_quantum_level: Some(0),
+        risk_level: "HIGH (Quantum-Vulnerable Classical Certificate)".to_string(),
+        confidence: Confidence::Low,
+        state: AssetState::Discovered,
+        detection_method: "static-check".to_string(),
+        details: "Initial discovery".to_string(),
+    };
+
+    let mut high_observed = low_discovered.clone();
+    high_observed.file_path = "tls://example.com:443 [1.2.3.4]".to_string();
+    high_observed.state = AssetState::Observed;
+    high_observed.confidence = Confidence::High;
+
+    cbom::write_cbom(&[low_discovered, high_observed], &cbom_path).unwrap();
+    let json: Value = serde_json::from_str(&fs::read_to_string(&cbom_path).unwrap()).unwrap();
+    let props = json["components"][0]["properties"].as_array().unwrap();
+
+    assert!(
+        props
+            .iter()
+            .any(|p| p["name"] == "ciphastra:state" && p["value"] == "Observed")
+    );
+    assert!(
+        props
+            .iter()
+            .any(|p| p["name"] == "ciphastra:confidence" && p["value"] == "HIGH")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_report_separates_unverified_code_and_acknowledges_pqc_tls() {
+    let dir = make_temp_dir("report_tailored");
+    let report_path = dir.join("report.html");
+
+    let findings = vec![CryptoFinding {
+        asset_id: "tls:rtih.co.in:443:1.3:X25519MLKEM768".to_string(),
+        file_path: "tls://rtih.co.in:443 [147.79.69.183]".to_string(),
+        asset_type: "Live TLS Key Exchange".to_string(),
+        cbom_kind: CbomAssetKind::Protocol,
+        algorithm: "TLS 1.3 / X25519MLKEM768 / TLS13_AES_256_GCM_SHA384".to_string(),
+        package_version: None,
+        primitive: Some("kem".to_string()),
+        oid: None,
+        signature_algorithm: None,
+        key_size_bits: None,
+        key_material_type: None,
+        protocol_type: Some("tls".to_string()),
+        protocol_version: Some("1.3".to_string()),
+        cert_subject: None,
+        cert_issuer: None,
+        cert_serial: None,
+        cert_not_before: None,
+        cert_not_after: None,
+        cert_fingerprint_sha256: None,
+        nist_quantum_level: Some(3),
+        risk_level: "OBSERVED (Hybrid PQC Key Exchange Negotiated)".to_string(),
+        confidence: Confidence::High,
+        state: AssetState::Observed,
+        detection_method: "live-tls-probe".to_string(),
+        details: "Peer 147.79.69.183:443".to_string(),
+    }];
+
+    report::write_html_report(
+        &findings,
+        Path::new("Live TLS Endpoints Only"),
+        0,
+        &report_path,
+    )
+    .unwrap();
+
+    let html = fs::read_to_string(&report_path).unwrap();
+    assert!(html.contains("Hybrid PQC Observed"));
+    assert!(html.contains("1 handshake(s) observed"));
+    assert!(html.contains("Key Exchange (Verified)"));
+    assert!(!html.contains("Action Required"));
+
+    let _ = fs::remove_dir_all(&dir);
 }
