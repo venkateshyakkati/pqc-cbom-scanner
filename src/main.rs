@@ -36,6 +36,10 @@ struct Cli {
     /// Exit with status code 1 if any HIGH or CRITICAL findings are detected (for CI/CD pipelines)
     #[arg(long, default_value_t = false)]
     fail_on_high: bool,
+
+    /// Exit with status code 3 if any INCONCLUSIVE items or scan errors occur (for strict CI/CD pipelines)
+    #[arg(long, default_value_t = false)]
+    fail_on_inconclusive: bool,
 }
 
 fn print_finding(f: &CryptoFinding) {
@@ -226,5 +230,14 @@ fn main() {
             eprintln!("\n[CI GATE FAILED] HIGH or CRITICAL cryptographic risks detected.");
             process::exit(1);
         }
+    }
+
+    // 5. Strict CI/CD Gate: Fail the pipeline if any targets/files were inconclusive
+    if cli.fail_on_inconclusive && inconclusive_count > 0 {
+        eprintln!(
+            "\n[CI GATE FAILED] {} INCONCLUSIVE item(s) detected. Incomplete scans are blocked by --fail-on-inconclusive.",
+            inconclusive_count
+        );
+        process::exit(3);
     }
 }
