@@ -96,9 +96,7 @@ pub fn write_html_report(
                 "badge-critical"
             } else if f.risk_level.contains("HIGH") {
                 "badge-high"
-            } else if f.risk_level.contains("Hybrid PQC")
-                || f.risk_level.starts_with("PQC-READY")
-            {
+            } else if f.risk_level.contains("Hybrid PQC") || f.risk_level.starts_with("PQC-READY") {
                 "badge-pqc"
             } else if f.risk_level.contains("INCONCLUSIVE") {
                 "badge-inconclusive"
@@ -293,8 +291,13 @@ pub fn write_html_report(
         rows_html = rows_html,
     );
 
-    fs::write(output_path, html)
-        .map_err(|e| format!("Failed to write HTML report {}: {}", output_path.display(), e))?;
+    fs::write(output_path, html).map_err(|e| {
+        format!(
+            "Failed to write HTML report {}: {}",
+            output_path.display(),
+            e
+        )
+    })?;
 
     Ok(())
 }

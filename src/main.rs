@@ -1,6 +1,6 @@
 use clap::Parser;
 use ignore::WalkBuilder;
-use pqc_cbom_scanner::models::{make_scan_error, AssetState, CbomAssetKind, CryptoFinding};
+use pqc_cbom_scanner::models::{AssetState, CbomAssetKind, CryptoFinding, make_scan_error};
 use pqc_cbom_scanner::{
     cbom, cert_scanner, code_scanner, config_scanner, dep_scanner, report, tls_scanner,
 };
