@@ -1,6 +1,6 @@
 use clap::Parser;
 use ignore::WalkBuilder;
-use pqc_cbom_scanner::models::{AssetState, CbomAssetKind, CryptoFinding, make_scan_error};
+use pqc_cbom_scanner::models::{make_scan_error, AssetState, CbomAssetKind, CryptoFinding};
 use pqc_cbom_scanner::{
     cbom, cert_scanner, code_scanner, config_scanner, dep_scanner, report, tls_scanner,
 };
@@ -29,17 +29,9 @@ struct Cli {
     #[arg(short, long, default_value = "cbom.json")]
     output: PathBuf,
 
-    /// Output path for the Executive HTML/PDF Readiness Report
+    /// Output path for the HTML Readiness Report
     #[arg(short, long, default_value = "pqc-report.html")]
     report: PathBuf,
-
-    /// Optional agency/company name to white-label the executive HTML/PDF report
-    #[arg(long)]
-    company_name: Option<String>,
-
-    /// Optional path to a local PNG, JPG, or SVG logo to embed in the HTML/PDF report
-    #[arg(long)]
-    logo: Option<PathBuf>,
 
     /// Exit with status code 1 if any HIGH or CRITICAL findings are detected (for CI/CD pipelines)
     #[arg(long, default_value_t = false)]
@@ -211,15 +203,8 @@ fn main() {
         }
     }
 
-    match report::write_html_report(
-        &all_findings,
-        &cli.path,
-        files_scanned,
-        &cli.report,
-        cli.company_name.as_deref(),
-        cli.logo.as_deref(),
-    ) {
-        Ok(_) => println!("Executive HTML report saved to: {}", cli.report.display()),
+    match report::write_html_report(&all_findings, &cli.path, files_scanned, &cli.report) {
+        Ok(_) => println!("HTML report saved to: {}", cli.report.display()),
         Err(err) => {
             eprintln!("[ERROR] Failed to export HTML report: {}", err);
             had_export_or_io_error = true;

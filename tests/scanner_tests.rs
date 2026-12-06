@@ -51,7 +51,7 @@ token = jwt.encode(payload, "SUPER-SECRET-JWT-KEY-999", algorithm="RS256")
     let cbom_path = dir.join("cbom.json");
     let html_path = dir.join("report.html");
     cbom::write_cbom(&findings, &cbom_path).unwrap();
-    report::write_html_report(&findings, &dir, 1, &html_path, None, None).unwrap();
+    report::write_html_report(&findings, &dir, 1, &html_path).unwrap();
 
     let cbom_text = fs::read_to_string(&cbom_path).unwrap();
     let html_text = fs::read_to_string(&html_path).unwrap();
@@ -295,7 +295,7 @@ fn test_cbom_1_6_schema_structure_and_report_transparency() {
     ];
 
     cbom::write_cbom(&findings, &cbom_path).unwrap();
-    report::write_html_report(&findings, &dir, 1, &report_path, Some("CiphAstra"), None).unwrap();
+    report::write_html_report(&findings, &dir, 1, &report_path).unwrap();
 
     let json: Value = serde_json::from_str(&fs::read_to_string(&cbom_path).unwrap()).unwrap();
     assert_eq!(json["bomFormat"], "CycloneDX");

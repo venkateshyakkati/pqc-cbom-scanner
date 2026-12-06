@@ -1,1 +1,21 @@
-/target
+# Rust build outputs
+/target/
+
+# Generated scanner outputs & local scratch folders
+cbom.json
+pqc-report.html
+*.cbom.json
+test_verify/
+targets.txt
+
+# Local secrets or test keys (never commit)
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/

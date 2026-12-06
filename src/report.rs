@@ -1,5 +1,4 @@
 use crate::models::{AssetState, CbomAssetKind, Confidence, CryptoFinding};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use std::collections::HashSet;
 use std::fs;
@@ -14,49 +13,12 @@ fn escape_html(input: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn build_logo_html(logo_path: Option<&Path>) -> String {
-    let path = match logo_path {
-        Some(p) => p,
-        None => return String::new(),
-    };
-
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!(
-                "  [LOGO WARNING] Could not read logo file {}: {}",
-                path.display(),
-                e
-            );
-            return String::new();
-        }
-    };
-
-    let mime_type = match path.extension().and_then(|ext| ext.to_str()) {
-        Some(ext) => match ext.to_lowercase().as_str() {
-            "svg" => "image/svg+xml",
-            "jpg" | "jpeg" => "image/jpeg",
-            "webp" => "image/webp",
-            _ => "image/png",
-        },
-        None => "image/png",
-    };
-
-    let encoded = STANDARD.encode(&bytes);
-    format!(
-        r#"<img src="data:{};base64,{}" alt="Company Logo" class="brand-logo" />"#,
-        mime_type, encoded
-    )
-}
-
-/// Generates a self-contained, print-to-PDF ready HTML executive report with transparent inventory metrics
+/// Generates a self-contained, print-to-PDF ready HTML report with transparent inventory metrics
 pub fn write_html_report(
     findings: &[CryptoFinding],
     target_path: &Path,
     files_scanned: usize,
     output_path: &Path,
-    company_name: Option<&str>,
-    logo_path: Option<&Path>,
 ) -> Result<(), String> {
     let mut unique_confirmed_ids = HashSet::new();
     let mut unique_classical_pk_ids = HashSet::new();
@@ -123,25 +85,6 @@ pub fn write_html_report(
         ("#16a34a", "No Exposure Found", "Within scanned scope")
     };
 
-    let logo_html = build_logo_html(logo_path);
-
-    let (brand_badge, footer_brand) = match company_name {
-        Some(name) if !name.trim().is_empty() => {
-            let safe_name = escape_html(name.trim());
-            (
-                format!(
-                    r#"<div class="brand-badge">Prepared by {}</div>"#,
-                    safe_name
-                ),
-                format!("Prepared by {}", safe_name),
-            )
-        }
-        _ => (
-            String::new(),
-            "Generated offline by CiphAstra (pqc-cbom-scanner)".to_string(),
-        ),
-    };
-
     let mut rows_html = String::new();
     if findings.is_empty() {
         rows_html.push_str(
@@ -153,7 +96,9 @@ pub fn write_html_report(
                 "badge-critical"
             } else if f.risk_level.contains("HIGH") {
                 "badge-high"
-            } else if f.risk_level.contains("Hybrid PQC") || f.risk_level.starts_with("PQC-READY") {
+            } else if f.risk_level.contains("Hybrid PQC")
+                || f.risk_level.starts_with("PQC-READY")
+            {
                 "badge-pqc"
             } else if f.risk_level.contains("INCONCLUSIVE") {
                 "badge-inconclusive"
@@ -219,8 +164,6 @@ pub fn write_html_report(
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #1e293b; background: #f8fafc; margin: 0; padding: 32px; }}
   .container {{ max-width: 1180px; margin: 0 auto; background: #ffffff; padding: 40px; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.06); }}
   .header {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; border-bottom: 2px solid #e2e8f0; padding-bottom: 20px; margin-bottom: 28px; }}
-  .brand-logo {{ max-height: 48px; max-width: 220px; object-fit: contain; display: block; margin-bottom: 12px; }}
-  .brand-badge {{ display: inline-block; background: #0f172a; color: #ffffff; font-size: 11px; font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase; padding: 4px 10px; border-radius: 4px; margin-bottom: 10px; }}
   .header h1 {{ margin: 0 0 6px 0; font-size: 25px; color: #0f172a; }}
   .meta {{ font-size: 13px; color: #64748b; line-height: 1.6; }}
   .status-box {{ text-align: right; padding: 14px 20px; border-radius: 10px; border: 2px solid {status_color}; min-width: 210px; }}
@@ -263,8 +206,6 @@ pub fn write_html_report(
 <div class="container">
   <div class="header">
     <div>
-      {logo_html}
-      {brand_badge}
       <h1>Cryptographic Asset &amp; PQC Readiness Report</h1>
       <div class="meta">
         <strong>Target Scanned:</strong> {target}<br>
@@ -333,15 +274,13 @@ pub fn write_html_report(
     </ul>
   </div>
 
-  <div class="footer">{footer_brand} &bull; Press Ctrl+P to Save as PDF</div>
+  <div class="footer">Generated offline by pqc-cbom-scanner (Apache-2.0) &bull; Press Ctrl+P to Save as PDF</div>
 </div>
 </body>
 </html>"#,
         status_color = status_color,
         status_title = status_title,
         status_sub = status_sub,
-        logo_html = logo_html,
-        brand_badge = brand_badge,
         target = escape_html(&target_path.display().to_string()),
         timestamp = timestamp,
         files_scanned = files_scanned,
@@ -352,16 +291,10 @@ pub fn write_html_report(
         potential_review = potential_review,
         inconclusive_count = inconclusive_count,
         rows_html = rows_html,
-        footer_brand = footer_brand,
     );
 
-    fs::write(output_path, html).map_err(|e| {
-        format!(
-            "Failed to write HTML report {}: {}",
-            output_path.display(),
-            e
-        )
-    })?;
+    fs::write(output_path, html)
+        .map_err(|e| format!("Failed to write HTML report {}: {}", output_path.display(), e))?;
 
     Ok(())
 }
