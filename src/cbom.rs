@@ -1,4 +1,4 @@
-use crate::cert_scanner::CryptoFinding;
+use crate::models::{CbomAssetKind, CryptoFinding};
 use chrono::Utc;
 use serde::Serialize;
 use std::fs;
@@ -20,6 +20,8 @@ struct CbomDocument {
 struct Metadata {
     timestamp: String,
     tools: ToolsWrapper,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    properties: Vec<Property>,
 }
 
 #[derive(Serialize)]
@@ -36,6 +38,12 @@ struct ToolComponent {
 }
 
 #[derive(Serialize)]
+struct Property {
+    name: String,
+    value: String,
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Component {
     #[serde(rename = "bom-ref")]
@@ -43,9 +51,14 @@ struct Component {
     #[serde(rename = "type")]
     component_type: String,
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
     description: String,
     evidence: Evidence,
-    crypto_properties: CryptoProperties,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crypto_properties: Option<CryptoProperties>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    properties: Vec<Property>,
 }
 
 #[derive(Serialize)]
@@ -63,42 +76,245 @@ struct Occurrence {
 struct CryptoProperties {
     asset_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     algorithm_properties: Option<AlgorithmProperties>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    certificate_properties: Option<CertificateProperties>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    protocol_properties: Option<ProtocolProperties>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    related_crypto_material_properties: Option<RelatedCryptoMaterialProperties>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AlgorithmProperties {
     primitive: String,
-    nist_quantum_security_level: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nist_quantum_security_level: Option<u8>,
 }
 
-/// Converts our scanned findings into a CycloneDX 1.6 CBOM JSON file
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CertificateProperties {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issuer_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_valid_before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_valid_after: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    certificate_format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    certificate_extension: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProtocolProperties {
+    #[serde(rename = "type")]
+    protocol_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RelatedCryptoMaterialProperties {
+    #[serde(rename = "type")]
+    material_type: String,
+}
+
+fn infer_file_extension(location: &str) -> Option<String> {
+    if location.starts_with("tls://") {
+        return None;
+    }
+    Path::new(location)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+}
+
+/// Converts scanned findings into a schema-aligned CycloneDX 1.6 CBOM JSON file
 pub fn write_cbom(findings: &[CryptoFinding], output_path: &Path) -> Result<(), String> {
     let mut components = Vec::new();
+    let mut metadata_properties = Vec::new();
+    let mut asset_counter = 0usize;
 
-    for (index, finding) in findings.iter().enumerate() {
-        let is_cert = finding.asset_type.contains("Certificate");
-        let is_vulnerable = finding.risk_level.contains("HIGH") || finding.risk_level.contains("CRITICAL");
+    for finding in findings {
+        if finding.cbom_kind == CbomAssetKind::ScanError {
+            metadata_properties.push(Property {
+                name: "ciphastra:scanIssue".to_string(),
+                value: format!(
+                    "{} | {} | {}",
+                    finding.file_path, finding.risk_level, finding.details
+                ),
+            });
+            continue;
+        }
+
+        asset_counter += 1;
+
+        let mut props = vec![
+            Property {
+                name: "ciphastra:assetId".to_string(),
+                value: finding.asset_id.clone(),
+            },
+            Property {
+                name: "ciphastra:riskLevel".to_string(),
+                value: finding.risk_level.clone(),
+            },
+            Property {
+                name: "ciphastra:confidence".to_string(),
+                value: finding.confidence.as_str().to_string(),
+            },
+            Property {
+                name: "ciphastra:state".to_string(),
+                value: finding.state.as_str().to_string(),
+            },
+            Property {
+                name: "ciphastra:detectionMethod".to_string(),
+                value: finding.detection_method.clone(),
+            },
+        ];
+
+        if let Some(ref sig) = finding.signature_algorithm {
+            props.push(Property {
+                name: "ciphastra:signatureAlgorithm".to_string(),
+                value: sig.clone(),
+            });
+        }
+        if let Some(bits) = finding.key_size_bits {
+            props.push(Property {
+                name: "ciphastra:keySizeBits".to_string(),
+                value: bits.to_string(),
+            });
+        }
+        if let Some(ref serial) = finding.cert_serial {
+            props.push(Property {
+                name: "ciphastra:serialNumber".to_string(),
+                value: serial.clone(),
+            });
+        }
+        if let Some(ref fp) = finding.cert_fingerprint_sha256 {
+            props.push(Property {
+                name: "ciphastra:sha256Fingerprint".to_string(),
+                value: fp.clone(),
+            });
+        }
+
+        if finding.cbom_kind != CbomAssetKind::Algorithm {
+            if let Some(ref prim) = finding.primitive {
+                props.push(Property {
+                    name: "ciphastra:primitive".to_string(),
+                    value: prim.clone(),
+                });
+            }
+            if let Some(level) = finding.nist_quantum_level {
+                props.push(Property {
+                    name: "ciphastra:nistQuantumSecurityLevel".to_string(),
+                    value: level.to_string(),
+                });
+            }
+        }
+
+        let (component_type, crypto_properties) = match finding.cbom_kind {
+            CbomAssetKind::Library => ("library".to_string(), None),
+            CbomAssetKind::Algorithm => (
+                "cryptographic-asset".to_string(),
+                Some(CryptoProperties {
+                    asset_type: "algorithm".to_string(),
+                    oid: finding.oid.clone(),
+                    algorithm_properties: Some(AlgorithmProperties {
+                        primitive: finding
+                            .primitive
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_string()),
+                        nist_quantum_security_level: finding.nist_quantum_level,
+                    }),
+                    certificate_properties: None,
+                    protocol_properties: None,
+                    related_crypto_material_properties: None,
+                }),
+            ),
+            CbomAssetKind::Certificate => (
+                "cryptographic-asset".to_string(),
+                Some(CryptoProperties {
+                    asset_type: "certificate".to_string(),
+                    oid: finding.oid.clone(),
+                    algorithm_properties: None,
+                    certificate_properties: Some(CertificateProperties {
+                        subject_name: finding.cert_subject.clone(),
+                        issuer_name: finding.cert_issuer.clone(),
+                        not_valid_before: finding.cert_not_before.clone(),
+                        not_valid_after: finding.cert_not_after.clone(),
+                        certificate_format: Some("X.509".to_string()),
+                        certificate_extension: infer_file_extension(&finding.file_path),
+                    }),
+                    protocol_properties: None,
+                    related_crypto_material_properties: None,
+                }),
+            ),
+            CbomAssetKind::Protocol => (
+                "cryptographic-asset".to_string(),
+                Some(CryptoProperties {
+                    asset_type: "protocol".to_string(),
+                    oid: finding.oid.clone(),
+                    algorithm_properties: None,
+                    certificate_properties: None,
+                    protocol_properties: Some(ProtocolProperties {
+                        protocol_type: finding
+                            .protocol_type
+                            .clone()
+                            .unwrap_or_else(|| "other".to_string()),
+                        version: finding.protocol_version.clone(),
+                    }),
+                    related_crypto_material_properties: None,
+                }),
+            ),
+            CbomAssetKind::RelatedCryptoMaterial => (
+                "cryptographic-asset".to_string(),
+                Some(CryptoProperties {
+                    asset_type: "related-crypto-material".to_string(),
+                    oid: finding.oid.clone(),
+                    algorithm_properties: None,
+                    certificate_properties: None,
+                    protocol_properties: None,
+                    related_crypto_material_properties: Some(RelatedCryptoMaterialProperties {
+                        material_type: finding
+                            .key_material_type
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_string()),
+                    }),
+                }),
+            ),
+            CbomAssetKind::ScanError => unreachable!(),
+        };
+
+        let bom_ref_prefix = match finding.cbom_kind {
+            CbomAssetKind::Library => "library",
+            CbomAssetKind::Certificate => "crypto-cert",
+            CbomAssetKind::Protocol => "crypto-protocol",
+            CbomAssetKind::RelatedCryptoMaterial => "crypto-material",
+            _ => "crypto-algo",
+        };
 
         components.push(Component {
-            bom_ref: format!("crypto-asset-{}", index + 1),
-            component_type: "cryptographic-asset".to_string(),
+            bom_ref: format!("{}-{}", bom_ref_prefix, asset_counter),
+            component_type,
             name: finding.algorithm.clone(),
-            description: format!("{} | {} | {}", finding.asset_type, finding.risk_level, finding.details),
+            version: finding.package_version.clone(),
+            description: format!("{} | {}", finding.asset_type, finding.details),
             evidence: Evidence {
                 occurrences: vec![Occurrence {
                     location: finding.file_path.clone(),
                 }],
             },
-            crypto_properties: CryptoProperties {
-                asset_type: if is_cert { "certificate".to_string() } else { "related-crypto-material".to_string() },
-                algorithm_properties: Some(AlgorithmProperties {
-                    primitive: "pke".to_string(),
-                    // 0 means broken by quantum computers (NIST standard)
-                    nist_quantum_security_level: if is_vulnerable { 0 } else { 1 },
-                }),
-            },
+            crypto_properties,
+            properties: props,
         });
     }
 
@@ -116,6 +332,7 @@ pub fn write_cbom(findings: &[CryptoFinding], output_path: &Path) -> Result<(), 
                     version: env!("CARGO_PKG_VERSION").to_string(),
                 }],
             },
+            properties: metadata_properties,
         },
         components,
     };

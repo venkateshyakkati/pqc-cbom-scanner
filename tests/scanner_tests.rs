@@ -1,0 +1,324 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use pqc_cbom_scanner::models::{
+    AssetState, CbomAssetKind, Confidence, CryptoFinding, make_scan_error,
+};
+use pqc_cbom_scanner::{cbom, cert_scanner, code_scanner, config_scanner, dep_scanner, report};
+use serde_json::Value;
+use std::fs;
+use std::path::PathBuf;
+use uuid::Uuid;
+
+fn make_temp_dir(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ciphastra_{}_{}", prefix, Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+#[test]
+fn test_sha256_nist_vector() {
+    assert_eq!(
+        cert_scanner::sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+#[test]
+fn test_code_scanner_redacts_secrets_and_skips_non_security_hashes() {
+    let dir = make_temp_dir("code");
+    let file = dir.join("auth.py");
+    fs::write(
+        &file,
+        r#"
+import hashlib
+# Safe non-security cache hash should be ignored
+cache = hashlib.md5(b"key", usedforsecurity=False).hexdigest()
+# Line with an embedded secret must NOT leak the secret into findings
+token = jwt.encode(payload, "SUPER-SECRET-JWT-KEY-999", algorithm="RS256")
+"#,
+    )
+    .unwrap();
+
+    let findings = code_scanner::scan_file(&file);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].algorithm, "RSA (JWT/Signature)");
+    assert_eq!(findings[0].primitive.as_deref(), Some("signature"));
+    assert!(
+        !findings[0].details.contains("SUPER-SECRET-JWT-KEY-999"),
+        "Secret leaked into finding details: {}",
+        findings[0].details
+    );
+
+    let cbom_path = dir.join("cbom.json");
+    let html_path = dir.join("report.html");
+    cbom::write_cbom(&findings, &cbom_path).unwrap();
+    report::write_html_report(&findings, &dir, 1, &html_path, None, None).unwrap();
+
+    let cbom_text = fs::read_to_string(&cbom_path).unwrap();
+    let html_text = fs::read_to_string(&html_path).unwrap();
+    assert!(!cbom_text.contains("SUPER-SECRET-JWT-KEY-999"));
+    assert!(!html_text.contains("SUPER-SECRET-JWT-KEY-999"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_nginx_tls12_and_cipher_exclusions_have_zero_false_positives() {
+    let dir = make_temp_dir("nginx_good");
+    let file = dir.join("nginx.conf");
+    fs::write(
+        &file,
+        r#"
+server {
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers HIGH:!aNULL:!MD5:!RC4:!3DES:!DES:!EXPORT;
+}
+"#,
+    )
+    .unwrap();
+
+    let findings = config_scanner::scan_file(&file);
+    assert!(
+        findings.is_empty(),
+        "Expected 0 findings on hardened Nginx config, got: {:?}",
+        findings
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_nginx_detects_enabled_weak_ciphers_and_legacy_tls() {
+    let dir = make_temp_dir("nginx_bad");
+    let file = dir.join("nginx.conf");
+    fs::write(
+        &file,
+        r#"
+server {
+    ssl_protocols TLSv1.1 TLSv1.2;
+    ssl_ciphers HIGH:!aNULL:RC4-SHA:DES-CBC3-SHA;
+}
+"#,
+    )
+    .unwrap();
+
+    let findings = config_scanner::scan_file(&file);
+    assert_eq!(findings.len(), 2);
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.risk_level.contains("CRITICAL") && f.algorithm.contains("Legacy SSL/TLS"))
+    );
+    assert!(findings.iter().any(|f| {
+        f.risk_level.contains("CRITICAL")
+            && f.details.contains("RC4-SHA")
+            && f.details.contains("DES-CBC3-SHA")
+    }));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_dep_scanner_extracts_exact_names_and_versions() {
+    let dir = make_temp_dir("deps");
+
+    let pkg_json = dir.join("package.json");
+    fs::write(
+        &pkg_json,
+        r#"{ "dependencies": { "jsonwebtoken": "^9.0.2", "md5": "^2.3.0" } }"#,
+    )
+    .unwrap();
+
+    let req_txt = dir.join("requirements.txt");
+    fs::write(&req_txt, "pycrypto==2.6.1\ncryptography>=43.0.0\n").unwrap();
+
+    let go_mod = dir.join("go.mod");
+    fs::write(
+        &go_mod,
+        "require (\n\tgithub.com/dgrijalva/jwt-go v3.2.0+incompatible\n\tgolang.org/x/crypto v0.28.0\n)\n",
+    )
+    .unwrap();
+
+    let node_findings = dep_scanner::scan_file(&pkg_json);
+    assert_eq!(node_findings.len(), 2);
+    let jwt = node_findings
+        .iter()
+        .find(|f| f.algorithm == "jsonwebtoken")
+        .expect("exact package name jsonwebtoken");
+    assert_eq!(jwt.package_version.as_deref(), Some("^9.0.2"));
+    assert!(jwt.risk_level.starts_with("INFO"));
+
+    let md5 = node_findings
+        .iter()
+        .find(|f| f.algorithm == "md5")
+        .expect("exact package name md5");
+    assert!(md5.risk_level.starts_with("CRITICAL"));
+
+    let py_findings = dep_scanner::scan_file(&req_txt);
+    assert_eq!(py_findings.len(), 2);
+    assert!(
+        py_findings
+            .iter()
+            .any(|f| f.algorithm == "pycrypto" && f.package_version.as_deref() == Some("==2.6.1"))
+    );
+    assert!(
+        py_findings
+            .iter()
+            .any(|f| f.algorithm == "cryptography" && f.risk_level.starts_with("INFO"))
+    );
+
+    let go_findings = dep_scanner::scan_file(&go_mod);
+    assert_eq!(go_findings.len(), 2);
+    assert!(go_findings.iter().any(|f| {
+        f.algorithm == "golang.org/x/crypto" && f.package_version.as_deref() == Some("v0.28.0")
+    }));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cert_scanner_pkcs8_spki_pqc_encrypted_openssh_and_corrupt() {
+    let dir = make_temp_dir("certs");
+
+    // 1. Real RFC 8410 Ed25519 PKCS#8 PrivateKeyInfo DER -> PEM
+    let mut ed25519_pkcs8 = vec![
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    ed25519_pkcs8.extend_from_slice(&[0u8; 32]);
+    let ed_pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        STANDARD.encode(&ed25519_pkcs8)
+    );
+    let ed_file = dir.join("ed25519.key");
+    fs::write(&ed_file, ed_pem).unwrap();
+
+    let ed_findings = cert_scanner::scan_file(&ed_file);
+    assert_eq!(ed_findings.len(), 1);
+    assert!(ed_findings[0].algorithm.contains("Ed25519"));
+    assert_eq!(ed_findings[0].oid.as_deref(), Some("1.3.101.112"));
+    assert_eq!(ed_findings[0].confidence, Confidence::High);
+
+    // 2. ML-DSA-65 (OID 2.16.840.1.101.3.4.3.18) SPKI Public Key
+    let mldsa65_spki = vec![
+        0x30, 0x14, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
+        0x03, 0x05, 0x00, 0x01, 0x02, 0x03, 0x04,
+    ];
+    let pqc_pem = format!(
+        "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+        STANDARD.encode(&mldsa65_spki)
+    );
+    let pqc_file = dir.join("mldsa65.pem");
+    fs::write(&pqc_file, pqc_pem).unwrap();
+
+    let pqc_findings = cert_scanner::scan_file(&pqc_file);
+    assert_eq!(pqc_findings.len(), 1);
+    assert!(pqc_findings[0].algorithm.contains("ML-DSA-65"));
+    assert_eq!(pqc_findings[0].nist_quantum_level, Some(3));
+    assert!(pqc_findings[0].risk_level.starts_with("PQC-READY"));
+
+    // 3. Encrypted PKCS#8 container -> INFO + Low confidence
+    let enc_file = dir.join("encrypted.key");
+    fs::write(
+        &enc_file,
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n",
+    )
+    .unwrap();
+    let enc_findings = cert_scanner::scan_file(&enc_file);
+    assert_eq!(enc_findings.len(), 1);
+    assert_eq!(enc_findings[0].confidence, Confidence::Low);
+    assert!(enc_findings[0].risk_level.starts_with("INFO"));
+
+    // 4. OpenSSH public key
+    let ssh_file = dir.join("id_ed25519.pub");
+    fs::write(
+        &ssh_file,
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey user@host\n",
+    )
+    .unwrap();
+    let ssh_findings = cert_scanner::scan_file(&ssh_file);
+    assert_eq!(ssh_findings.len(), 1);
+    assert!(ssh_findings[0].algorithm.contains("Ed25519"));
+    assert!(!ssh_findings[0].details.contains("AAAAC3NzaC1lZDI1NTE5"));
+
+    // 5. Corrupt .pem file must return INCONCLUSIVE, never empty
+    let bad_file = dir.join("corrupt.pem");
+    fs::write(&bad_file, "this is not a certificate or key").unwrap();
+    let bad_findings = cert_scanner::scan_file(&bad_file);
+    assert_eq!(bad_findings.len(), 1);
+    assert_eq!(bad_findings[0].state, AssetState::Inconclusive);
+    assert_eq!(bad_findings[0].cbom_kind, CbomAssetKind::ScanError);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cbom_1_6_schema_structure_and_report_transparency() {
+    let dir = make_temp_dir("cbom");
+    let cbom_path = dir.join("cbom.json");
+    let report_path = dir.join("pqc-report.html");
+
+    let findings = vec![
+        CryptoFinding {
+            asset_id: "dep:node.js:jsonwebtoken@^9.0.2".to_string(),
+            file_path: "package.json".to_string(),
+            asset_type: "Node.js Dependency".to_string(),
+            cbom_kind: CbomAssetKind::Library,
+            algorithm: "jsonwebtoken".to_string(),
+            package_version: Some("^9.0.2".to_string()),
+            primitive: None,
+            oid: None,
+            signature_algorithm: None,
+            key_size_bits: None,
+            key_material_type: None,
+            protocol_type: None,
+            protocol_version: None,
+            cert_subject: None,
+            cert_issuer: None,
+            cert_serial: None,
+            cert_not_before: None,
+            cert_not_after: None,
+            cert_fingerprint_sha256: None,
+            nist_quantum_level: None,
+            risk_level: "INFO (Crypto-Capable Dependency — Inspect Algorithm Usage)".to_string(),
+            confidence: Confidence::Medium,
+            state: AssetState::Discovered,
+            detection_method: "dependency-manifest-parser".to_string(),
+            details: "Line 3 | Package: jsonwebtoken | Version: ^9.0.2".to_string(),
+        },
+        make_scan_error(
+            "tls://unreachable.invalid:443".to_string(),
+            "Live TLS Probe",
+            "DNS Resolution Failed",
+            "live-tls-probe",
+            "Could not resolve host".to_string(),
+        ),
+    ];
+
+    cbom::write_cbom(&findings, &cbom_path).unwrap();
+    report::write_html_report(&findings, &dir, 1, &report_path, Some("CiphAstra"), None).unwrap();
+
+    let json: Value = serde_json::from_str(&fs::read_to_string(&cbom_path).unwrap()).unwrap();
+    assert_eq!(json["bomFormat"], "CycloneDX");
+    assert_eq!(json["specVersion"], "1.6");
+
+    // Library component emitted properly with version and without cryptoProperties
+    let components = json["components"].as_array().unwrap();
+    assert_eq!(components.len(), 1);
+    assert_eq!(components[0]["type"], "library");
+    assert_eq!(components[0]["name"], "jsonwebtoken");
+    assert_eq!(components[0]["version"], "^9.0.2");
+    assert!(components[0].get("cryptoProperties").is_none());
+
+    // ScanError stored in metadata.properties, never as a fake cryptographic component
+    let meta_props = json["metadata"]["properties"].as_array().unwrap();
+    assert_eq!(meta_props.len(), 1);
+    assert_eq!(meta_props[0]["name"], "ciphastra:scanIssue");
+
+    // Report uses transparent metrics and contains no arbitrary /100 score
+    let html = fs::read_to_string(&report_path).unwrap();
+    assert!(html.contains("Unique Confirmed"));
+    assert!(html.contains("Inconclusive Items"));
+    assert!(!html.contains("/100"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

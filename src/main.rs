@@ -1,13 +1,10 @@
-mod cbom;
-mod cert_scanner;
-mod code_scanner;
-mod config_scanner;
-mod dep_scanner;
-mod report;
-mod tls_scanner;
-
 use clap::Parser;
 use ignore::WalkBuilder;
+use pqc_cbom_scanner::models::{AssetState, CbomAssetKind, CryptoFinding, make_scan_error};
+use pqc_cbom_scanner::{
+    cbom, cert_scanner, code_scanner, config_scanner, dep_scanner, report, tls_scanner,
+};
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::process;
@@ -49,39 +46,86 @@ struct Cli {
     fail_on_high: bool,
 }
 
+fn print_finding(f: &CryptoFinding) {
+    println!(
+        "[{}] [{} | {} Conf] {} ({}) -> {} | {}",
+        f.risk_level, f.state, f.confidence, f.asset_type, f.algorithm, f.file_path, f.details
+    );
+}
+
 fn main() {
     let cli = Cli::parse();
     println!("Scanning folder: {}\n", cli.path.display());
 
-    let mut files_scanned = 0;
+    let mut files_scanned = 0usize;
     let mut all_findings = Vec::new();
+    let mut had_export_or_io_error = false;
 
     // 1. Scan local files (certs, keys, dependencies, configs, source code)
-    for result in WalkBuilder::new(&cli.path).build() {
-        if let Ok(entry) = result {
-            let path = entry.path();
-            if entry.file_type().is_some_and(|ft| ft.is_file()) {
-                files_scanned += 1;
+    let ignored_dirs = [
+        "venv",
+        ".venv",
+        "env",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        "__pycache__",
+        ".git",
+        ".next",
+        "vendor",
+    ];
 
-                let findings = if cert_scanner::is_cert_or_key_file(path) {
-                    cert_scanner::scan_file(path)
-                } else if dep_scanner::is_dependency_file(path) {
-                    dep_scanner::scan_file(path)
-                } else if config_scanner::is_config_file(path) {
-                    config_scanner::scan_file(path)
-                } else if code_scanner::is_source_code_file(path) {
-                    code_scanner::scan_file(path)
-                } else {
-                    Vec::new()
-                };
+    let walker = WalkBuilder::new(&cli.path)
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if entry.file_type().is_some_and(|ft| ft.is_dir())
+                && let Some(name) = entry.file_name().to_str()
+                && ignored_dirs.iter().any(|&d| d.eq_ignore_ascii_case(name))
+            {
+                return false;
+            }
+            true
+        })
+        .build();
 
-                for f in findings {
-                    println!(
-                        "[{}] {} ({}) -> {} | {}",
-                        f.risk_level, f.asset_type, f.algorithm, f.file_path, f.details
-                    );
-                    all_findings.push(f);
+    for result in walker {
+        match result {
+            Ok(entry) => {
+                let path = entry.path();
+                if entry.file_type().is_some_and(|ft| ft.is_file()) {
+                    files_scanned += 1;
+
+                    let findings = if cert_scanner::is_cert_or_key_file(path) {
+                        cert_scanner::scan_file(path)
+                    } else if dep_scanner::is_dependency_file(path) {
+                        dep_scanner::scan_file(path)
+                    } else if config_scanner::is_config_file(path) {
+                        config_scanner::scan_file(path)
+                    } else if code_scanner::is_source_code_file(path) {
+                        code_scanner::scan_file(path)
+                    } else {
+                        Vec::new()
+                    };
+
+                    for f in findings {
+                        print_finding(&f);
+                        all_findings.push(f);
+                    }
                 }
+            }
+            Err(err) => {
+                let f = make_scan_error(
+                    cli.path.display().to_string(),
+                    "Filesystem Traversal",
+                    "Directory Traversal Failed",
+                    "directory-walker",
+                    err.to_string(),
+                );
+                print_finding(&f);
+                all_findings.push(f);
             }
         }
     }
@@ -89,12 +133,8 @@ fn main() {
     // 2. Optional single live TLS endpoint scan
     if let Some(ref target) = cli.target {
         println!("\nProbing live TLS endpoint: {}", target);
-        let tls_findings = tls_scanner::scan_endpoint(target);
-        for f in tls_findings {
-            println!(
-                "[{}] {} ({}) -> {} | {}",
-                f.risk_level, f.asset_type, f.algorithm, f.file_path, f.details
-            );
+        for f in tls_scanner::scan_endpoint(target) {
+            print_finding(&f);
             all_findings.push(f);
         }
     }
@@ -109,29 +149,66 @@ fn main() {
                         continue;
                     }
                     println!("\nProbing live TLS endpoint: {}", target);
-                    let tls_findings = tls_scanner::scan_endpoint(target);
-                    for f in tls_findings {
-                        println!(
-                            "[{}] {} ({}) -> {} | {}",
-                            f.risk_level, f.asset_type, f.algorithm, f.file_path, f.details
-                        );
+                    for f in tls_scanner::scan_endpoint(target) {
+                        print_finding(&f);
                         all_findings.push(f);
                     }
                 }
             }
-            Err(e) => eprintln!("Error reading targets file {}: {}", targets_path.display(), e),
+            Err(e) => {
+                had_export_or_io_error = true;
+                let f = make_scan_error(
+                    targets_path.display().to_string(),
+                    "Targets File",
+                    "Targets File Read Failed",
+                    "batch-tls-loader",
+                    format!("Could not read targets file: {}", e),
+                );
+                print_finding(&f);
+                all_findings.push(f);
+            }
         }
     }
 
+    let inconclusive_count = all_findings
+        .iter()
+        .filter(|f| f.state == AssetState::Inconclusive || f.cbom_kind == CbomAssetKind::ScanError)
+        .count();
+    let unique_assets = all_findings
+        .iter()
+        .filter(|f| f.state != AssetState::Inconclusive && f.cbom_kind != CbomAssetKind::ScanError)
+        .map(|f| f.asset_id.as_str())
+        .collect::<HashSet<_>>()
+        .len();
+    let confirmed_count = all_findings
+        .iter()
+        .filter(|f| {
+            matches!(f.state, AssetState::Observed | AssetState::Configured)
+                && !f.risk_level.starts_with("INFO")
+        })
+        .count();
+    let review_count = all_findings
+        .len()
+        .saturating_sub(confirmed_count + inconclusive_count);
+
     println!(
-        "\nScan complete. Files checked: {} | Cryptographic assets found: {}",
-        files_scanned,
-        all_findings.len()
+        "\nScan complete. Files checked: {} | Unique assets: {} | Confirmed: {} | Review: {} | Inconclusive: {}",
+        files_scanned, unique_assets, confirmed_count, review_count, inconclusive_count
     );
+
+    if inconclusive_count > 0 {
+        eprintln!(
+            "[WARNING] {} item(s) returned INCONCLUSIVE results. Do not treat incomplete scans as clean.",
+            inconclusive_count
+        );
+    }
 
     match cbom::write_cbom(&all_findings, &cli.output) {
         Ok(_) => println!("CycloneDX 1.6 CBOM saved to: {}", cli.output.display()),
-        Err(err) => eprintln!("Error exporting CBOM: {}", err),
+        Err(err) => {
+            eprintln!("[ERROR] Failed to export CBOM: {}", err);
+            had_export_or_io_error = true;
+        }
     }
 
     match report::write_html_report(
@@ -143,7 +220,15 @@ fn main() {
         cli.logo.as_deref(),
     ) {
         Ok(_) => println!("Executive HTML report saved to: {}", cli.report.display()),
-        Err(err) => eprintln!("Error exporting HTML report: {}", err),
+        Err(err) => {
+            eprintln!("[ERROR] Failed to export HTML report: {}", err);
+            had_export_or_io_error = true;
+        }
+    }
+
+    if had_export_or_io_error {
+        eprintln!("\n[SCAN ERROR] One or more required files failed to read or export.");
+        process::exit(2);
     }
 
     // 4. CI/CD Gate: Fail the pipeline if HIGH or CRITICAL risks exist
