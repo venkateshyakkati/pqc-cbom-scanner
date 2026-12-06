@@ -1,6 +1,7 @@
 use crate::models::{CbomAssetKind, CryptoFinding};
 use chrono::Utc;
 use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use uuid::Uuid;
@@ -138,21 +139,42 @@ fn infer_file_extension(location: &str) -> Option<String> {
         .map(|s| s.to_lowercase())
 }
 
-/// Converts scanned findings into a schema-aligned CycloneDX 1.6 CBOM JSON file
+/// Converts scanned findings into a deduplicated, schema-aligned CycloneDX 1.6 CBOM JSON file
 pub fn write_cbom(findings: &[CryptoFinding], output_path: &Path) -> Result<(), String> {
-    let mut components = Vec::new();
-    let mut metadata_properties = Vec::new();
+    let mut components: Vec<Component> = Vec::new();
+    let mut asset_index: HashMap<String, usize> = HashMap::new();
+    let mut metadata_properties: Vec<Property> = Vec::new();
+    let mut seen_issues: HashSet<String> = HashSet::new();
     let mut asset_counter = 0usize;
 
     for finding in findings {
         if finding.cbom_kind == CbomAssetKind::ScanError {
-            metadata_properties.push(Property {
-                name: "ciphastra:scanIssue".to_string(),
-                value: format!(
-                    "{} | {} | {}",
-                    finding.file_path, finding.risk_level, finding.details
-                ),
-            });
+            let issue_value = format!(
+                "{} | {} | {}",
+                finding.file_path, finding.risk_level, finding.details
+            );
+            if seen_issues.insert(issue_value.clone()) {
+                metadata_properties.push(Property {
+                    name: "ciphastra:scanIssue".to_string(),
+                    value: issue_value,
+                });
+            }
+            continue;
+        }
+
+        // Deduplicate components by asset_id and merge unique locations into evidence.occurrences
+        if let Some(&idx) = asset_index.get(&finding.asset_id) {
+            let comp = &mut components[idx];
+            if !comp
+                .evidence
+                .occurrences
+                .iter()
+                .any(|o| o.location == finding.file_path)
+            {
+                comp.evidence.occurrences.push(Occurrence {
+                    location: finding.file_path.clone(),
+                });
+            }
             continue;
         }
 
@@ -301,6 +323,9 @@ pub fn write_cbom(findings: &[CryptoFinding], output_path: &Path) -> Result<(), 
             CbomAssetKind::RelatedCryptoMaterial => "crypto-material",
             _ => "crypto-algo",
         };
+
+        let idx = components.len();
+        asset_index.insert(finding.asset_id.clone(), idx);
 
         components.push(Component {
             bom_ref: format!("{}-{}", bom_ref_prefix, asset_counter),

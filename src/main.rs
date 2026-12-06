@@ -25,6 +25,10 @@ struct Cli {
     #[arg(long)]
     targets_file: Option<PathBuf>,
 
+    /// Optional path to a custom PEM CA bundle for probing endpoints signed by private enterprise CAs
+    #[arg(long)]
+    ca_bundle: Option<PathBuf>,
+
     /// Output path for the CycloneDX 1.6 CBOM JSON file
     #[arg(short, long, default_value = "cbom.json")]
     output: PathBuf,
@@ -129,7 +133,7 @@ fn main() {
     // 2. Optional single live TLS endpoint scan
     if let Some(ref target) = cli.target {
         println!("\nProbing live TLS endpoint: {}", target);
-        for f in tls_scanner::scan_endpoint(target) {
+        for f in tls_scanner::scan_endpoint_with_ca(target, cli.ca_bundle.as_deref()) {
             print_finding(&f);
             all_findings.push(f);
         }
@@ -145,7 +149,7 @@ fn main() {
                         continue;
                     }
                     println!("\nProbing live TLS endpoint: {}", target);
-                    for f in tls_scanner::scan_endpoint(target) {
+                    for f in tls_scanner::scan_endpoint_with_ca(target, cli.ca_bundle.as_deref()) {
                         print_finding(&f);
                         all_findings.push(f);
                     }

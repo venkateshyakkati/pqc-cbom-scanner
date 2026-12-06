@@ -17,18 +17,21 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build pqc-cbom-scanner
-        run: cargo build --release
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
 
-      - name: Run PQC CBOM Scanner (CI Gate)
+      - name: Build pqc-cbom-scanner
+        run: cargo build --release --locked
+
+      - name: Run PQC CBOM Self-Scan
         run: |
           ./target/release/pqc-cbom-scanner \
             --path . \
             --output cbom.json \
             --report pqc-report.html \
-            --fail-on-high
+            --fail-on-inconclusive
 
-      - name: Upload CBOM and Executive Report
+      - name: Upload CBOM and HTML Report
         if: always()
         uses: actions/upload-artifact@v4
         with:

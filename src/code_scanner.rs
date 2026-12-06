@@ -23,7 +23,7 @@ fn get_rules() -> &'static Vec<CodeRule> {
                 primitive: "hash",
                 risk_level: "CRITICAL (Broken Classical)",
                 regex: Regex::new(
-                    r#"(?i)(hashlib\.md5|createHash\(['"]md5['"]\)|getInstance\(['"]MD5['"]\)|md5\.New\()"#,
+                    r#"(?i)(hashlib\.md5|createHash\(['"]md5['"]\)|getInstance\(['"]MD5['"]\)|md5\.New\(|md5::(?:compute|Md5::new|Context::new)|Md5::digest\()"#,
                 )
                 .unwrap(),
             },
@@ -33,7 +33,17 @@ fn get_rules() -> &'static Vec<CodeRule> {
                 primitive: "hash",
                 risk_level: "CRITICAL (Broken Classical)",
                 regex: Regex::new(
-                    r#"(?i)(hashlib\.sha1|createHash\(['"]sha1['"]\)|getInstance\(['"]SHA-?1['"]\)|sha1\.New\()"#,
+                    r#"(?i)(hashlib\.sha1|createHash\(['"]sha1['"]\)|getInstance\(['"]SHA-?1['"]\)|sha1\.New\(|sha1::(?:Sha1::new|Sha1::digest)|ring::digest::SHA1(?:_FOR_LEGACY_USE_ONLY)?)"#,
+                )
+                .unwrap(),
+            },
+            CodeRule {
+                rule_id: "CODE-CIPHER-WEAK",
+                algorithm: "DES / 3DES / RC4",
+                primitive: "block-cipher",
+                risk_level: "CRITICAL (Broken Classical)",
+                regex: Regex::new(
+                    r#"(?i)(DES3?\.new\(|ARC4\.new\(|createCipheriv\(['"](?:des|des-ede3|rc4)|getInstance\(['"](?:DES|DESede|RC4)['"/])"#,
                 )
                 .unwrap(),
             },
@@ -50,7 +60,7 @@ fn get_rules() -> &'static Vec<CodeRule> {
                 primitive: "pke",
                 risk_level: "HIGH (Quantum-Vulnerable)",
                 regex: Regex::new(
-                    r#"(?i)(rsa\.generate_private_key|RSA\.generate|generateKeyPair\(['"]rsa['"]|getInstance\(['"]RSA['"]\)|rsa\.GenerateKey)"#,
+                    r#"(?i)(rsa\.generate_private_key|RSA\.generate|generateKeyPair\(['"]rsa['"]|getInstance\(['"]RSA['"]\)|rsa\.GenerateKey|rsa::(?:RsaPrivateKey|RsaPublicKey|Pkcs1v15|Oaep)|ring::signature::RSA_|openssl::rsa::)"#,
                 )
                 .unwrap(),
             },
@@ -60,7 +70,7 @@ fn get_rules() -> &'static Vec<CodeRule> {
                 primitive: "signature",
                 risk_level: "HIGH (Quantum-Vulnerable)",
                 regex: Regex::new(
-                    r#"(?i)(ec\.generate_private_key|ecdsa\.GenerateKey|getInstance\(['"]EC['"]\)|['"]ES(256|384|512)['"]|SECP256R1|Ed25519)"#,
+                    r#"(?i)(ec\.generate_private_key|ecdsa\.GenerateKey|getInstance\(['"]EC['"]\)|['"]ES(256|384|512)['"]|SECP(?:256|384)R1|Ed25519(?:Private|Public)Key|ed25519\.GenerateKey|ed25519_dalek::(?:SigningKey|VerifyingKey)|ring::signature::(?:ECDSA_|ED25519)|ring::agreement::(?:X25519|ECDH_)|(?:p256|p384|k256)::(?:SecretKey|SigningKey|ecdsa)|openssl::ec::)"#,
                 )
                 .unwrap(),
             },
@@ -68,12 +78,13 @@ fn get_rules() -> &'static Vec<CodeRule> {
     })
 }
 
-/// Checks if a file is a supported source-code file
+/// Checks if a file is a supported source-code file (15 languages including Rust)
 pub fn is_source_code_file(path: &Path) -> bool {
     match path.extension().and_then(|ext| ext.to_str()) {
         Some(ext) => matches!(
             ext.to_lowercase().as_str(),
-            "py" | "js"
+            "rs" | "py"
+                | "js"
                 | "ts"
                 | "jsx"
                 | "tsx"
@@ -164,7 +175,7 @@ pub fn scan_file(path: &Path) -> Vec<CryptoFinding> {
                     confidence: Confidence::Low,
                     state: AssetState::Discovered,
                     detection_method: "static-regex".to_string(),
-                    // Sanitized evidence only — never export raw source line (prevents secret leakage)
+                    // Sanitized evidence only -- never export raw source line (prevents secret leakage)
                     details: format!(
                         "Line {} | Rule: {} | Matched token: {}",
                         line_idx + 1,

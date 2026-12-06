@@ -1,39 +1,167 @@
 use crate::cert_scanner::analyze_x509_der;
 use crate::models::{AssetState, CbomAssetKind, Confidence, CryptoFinding, make_scan_error};
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::fs;
+use std::net::{Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use x509_parser::pem::Pem;
 
-/// Splits "host:port", "[ipv6]:port", or bare "host" (defaults to port 443)
-fn parse_target(target: &str) -> (&str, u16) {
+/// Parses "host:port", "[ipv6]:port", or bare "host" (defaults to 443 only when no port is given).
+/// Explicitly rejects malformed or out-of-range ports instead of silently falling back to 443.
+fn parse_target(target: &str) -> Result<(&str, u16), String> {
     let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("Target endpoint cannot be empty".to_string());
+    }
+
     if let Some(rest) = trimmed.strip_prefix('[') {
         if let Some((host, port_str)) = rest.split_once("]:") {
-            return (host, port_str.parse::<u16>().unwrap_or(443));
+            if host.is_empty() {
+                return Err(format!("Missing IPv6 host in target '{}'", trimmed));
+            }
+            let port = port_str
+                .parse::<u16>()
+                .map_err(|_| format!("Invalid port '{}' in target '{}'", port_str, trimmed))?;
+            if port == 0 {
+                return Err(format!("Port 0 is not valid in target '{}'", trimmed));
+            }
+            return Ok((host, port));
         }
-        return (rest.trim_end_matches(']'), 443);
+        if let Some(host) = rest.strip_suffix(']') {
+            if host.is_empty() {
+                return Err(format!("Missing IPv6 host in target '{}'", trimmed));
+            }
+            return Ok((host, 443));
+        }
+        return Err(format!(
+            "Malformed bracketed IPv6 target '{}' (expected [ipv6]:port)",
+            trimmed
+        ));
     }
-    if trimmed.matches(':').count() == 1
+
+    let colon_count = trimmed.matches(':').count();
+    if colon_count == 1
         && let Some((host, port_str)) = trimmed.rsplit_once(':')
     {
-        return (host, port_str.parse::<u16>().unwrap_or(443));
+        if host.is_empty() {
+            return Err(format!("Missing hostname in target '{}'", trimmed));
+        }
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| format!("Invalid port '{}' in target '{}'", port_str, trimmed))?;
+        if port == 0 {
+            return Err(format!("Port 0 is not valid in target '{}'", trimmed));
+        }
+        return Ok((host, port));
     }
-    (trimmed, 443)
+
+    if colon_count > 1 {
+        if trimmed.parse::<Ipv6Addr>().is_ok() {
+            return Ok((trimmed, 443));
+        }
+        return Err(format!(
+            "Invalid target '{}' (wrap IPv6 addresses in brackets, e.g. [::1]:443)",
+            trimmed
+        ));
+    }
+
+    Ok((trimmed, 443))
 }
 
-/// Connects to every resolved IP for a live TLS endpoint (e.g. "cloudflare.com:443")
-/// and inspects the client-negotiated TLS version, key exchange group, and certificate chain.
-pub fn scan_endpoint(target: &str) -> Vec<CryptoFinding> {
-    let mut findings = Vec::new();
-    let (host, port) = parse_target(target);
-    let endpoint = format!("tls://{}:{}", host, port);
-
-    // Build a rustls client using aws-lc-rs (prefers X25519MLKEM768 by default)
-    let root_store = RootCertStore {
+fn build_root_store(ca_bundle: Option<&Path>) -> Result<RootCertStore, String> {
+    let mut root_store = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
+
+    if let Some(bundle_path) = ca_bundle {
+        let bytes = fs::read(bundle_path).map_err(|e| {
+            format!(
+                "Could not read custom CA bundle '{}': {}",
+                bundle_path.display(),
+                e
+            )
+        })?;
+
+        let mut added = 0usize;
+        for pem_res in Pem::iter_from_buffer(&bytes) {
+            match pem_res {
+                Ok(pem) if pem.label.eq_ignore_ascii_case("CERTIFICATE") => {
+                    let cert_der = CertificateDer::from(pem.contents);
+                    root_store.add(cert_der).map_err(|e| {
+                        format!(
+                            "Failed to add certificate from CA bundle '{}': {}",
+                            bundle_path.display(),
+                            e
+                        )
+                    })?;
+                    added += 1;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(format!(
+                        "Malformed PEM block in CA bundle '{}': {}",
+                        bundle_path.display(),
+                        e
+                    ));
+                }
+            }
+        }
+
+        if added == 0 {
+            return Err(format!(
+                "No valid PEM CERTIFICATE blocks found in CA bundle '{}'",
+                bundle_path.display()
+            ));
+        }
+    }
+
+    Ok(root_store)
+}
+
+/// Probes a live TLS endpoint using default WebPKI root certificates
+pub fn scan_endpoint(target: &str) -> Vec<CryptoFinding> {
+    scan_endpoint_with_ca(target, None)
+}
+
+/// Connects to every resolved IP for a live TLS endpoint (e.g. "cloudflare.com:443"),
+/// optionally trusting an additional enterprise PEM CA bundle.
+pub fn scan_endpoint_with_ca(target: &str, ca_bundle: Option<&Path>) -> Vec<CryptoFinding> {
+    let mut findings = Vec::new();
+
+    let (host, port) = match parse_target(target) {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            findings.push(make_scan_error(
+                format!("tls://{}", target.trim()),
+                "Live TLS Probe",
+                "Invalid Target Specification",
+                "live-tls-probe",
+                reason,
+            ));
+            return findings;
+        }
+    };
+
+    let endpoint = format!("tls://{}:{}", host, port);
+
+    let root_store = match build_root_store(ca_bundle) {
+        Ok(store) => store,
+        Err(reason) => {
+            findings.push(make_scan_error(
+                endpoint,
+                "Live TLS Probe",
+                "CA Bundle Load Failed",
+                "live-tls-probe",
+                reason,
+            ));
+            return findings;
+        }
+    };
+
+    // Build a rustls client using aws-lc-rs (prefers X25519MLKEM768 by default)
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config =
         match ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions() {

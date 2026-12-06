@@ -2,7 +2,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pqc_cbom_scanner::models::{
     AssetState, CbomAssetKind, Confidence, CryptoFinding, make_scan_error,
 };
-use pqc_cbom_scanner::{cbom, cert_scanner, code_scanner, config_scanner, dep_scanner, report};
+use pqc_cbom_scanner::{
+    cbom, cert_scanner, code_scanner, config_scanner, dep_scanner, report, tls_scanner,
+};
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
@@ -321,4 +323,160 @@ fn test_cbom_1_6_schema_structure_and_report_transparency() {
     assert!(!html.contains("/100"));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cbom_deduplicates_components_by_asset_id() {
+    let dir = make_temp_dir("cbom_dedup");
+    let cbom_path = dir.join("cbom.json");
+
+    let make_tls_finding = |ip: &str| CryptoFinding {
+        asset_id: "tls:example.com:443:1.3:X25519MLKEM768".to_string(),
+        file_path: format!("tls://example.com:443 [{}]", ip),
+        asset_type: "Live TLS Key Exchange".to_string(),
+        cbom_kind: CbomAssetKind::Protocol,
+        algorithm: "TLS 1.3 / X25519MLKEM768 / TLS13_AES_256_GCM_SHA384".to_string(),
+        package_version: None,
+        primitive: Some("kem".to_string()),
+        oid: None,
+        signature_algorithm: None,
+        key_size_bits: None,
+        key_material_type: None,
+        protocol_type: Some("tls".to_string()),
+        protocol_version: Some("1.3".to_string()),
+        cert_subject: None,
+        cert_issuer: None,
+        cert_serial: None,
+        cert_not_before: None,
+        cert_not_after: None,
+        cert_fingerprint_sha256: None,
+        nist_quantum_level: Some(3),
+        risk_level: "OBSERVED (Hybrid PQC Key Exchange Negotiated)".to_string(),
+        confidence: Confidence::High,
+        state: AssetState::Observed,
+        detection_method: "live-tls-probe".to_string(),
+        details: format!("Peer {}:443", ip),
+    };
+
+    let findings = vec![
+        make_tls_finding("104.18.18.98"),
+        make_tls_finding("104.18.19.98"),
+    ];
+    cbom::write_cbom(&findings, &cbom_path).unwrap();
+
+    let json: Value = serde_json::from_str(&fs::read_to_string(&cbom_path).unwrap()).unwrap();
+    let components = json["components"].as_array().unwrap();
+    assert_eq!(
+        components.len(),
+        1,
+        "Duplicate asset_id must merge into 1 component"
+    );
+    let occurrences = components[0]["evidence"]["occurrences"].as_array().unwrap();
+    assert_eq!(
+        occurrences.len(),
+        2,
+        "Both peer IP locations must be preserved"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_rust_source_and_cargo_manifests_are_scanned() {
+    let dir = make_temp_dir("rust_scan");
+
+    let rs_file = dir.join("crypto_util.rs");
+    fs::write(
+        &rs_file,
+        r#"
+fn demo() {
+    let _ = md5::compute(b"legacy");
+    let _ = rsa::RsaPrivateKey::new(&mut rng, 2048);
+    let _ = ed25519_dalek::SigningKey::from_bytes(&[0u8; 32]);
+}
+"#,
+    )
+    .unwrap();
+
+    let rs_findings = code_scanner::scan_file(&rs_file);
+    assert_eq!(rs_findings.len(), 3);
+    assert!(rs_findings.iter().any(|f| f.algorithm == "MD5"));
+    assert!(rs_findings.iter().any(|f| f.algorithm == "RSA"));
+    assert!(rs_findings.iter().any(|f| f.algorithm.contains("Ed25519")));
+
+    let cargo_toml = dir.join("Cargo.toml");
+    fs::write(
+        &cargo_toml,
+        r#"
+[package]
+name = "md5"
+version = "0.1.0"
+
+[dependencies]
+md-5 = "0.10.6"
+rustls = { version = "0.23.48", default-features = false }
+ml-kem = "0.2.1"
+"#,
+    )
+    .unwrap();
+
+    let toml_findings = dep_scanner::scan_file(&cargo_toml);
+    assert_eq!(toml_findings.len(), 3);
+    assert!(
+        toml_findings
+            .iter()
+            .any(|f| f.algorithm == "md-5" && f.risk_level.starts_with("CRITICAL"))
+    );
+    assert!(
+        toml_findings
+            .iter()
+            .any(|f| f.algorithm == "rustls" && f.package_version.as_deref() == Some("0.23.48"))
+    );
+    assert!(
+        toml_findings
+            .iter()
+            .any(|f| f.algorithm == "ml-kem" && f.risk_level.contains("PQC-Capable"))
+    );
+
+    let cargo_lock = dir.join("Cargo.lock");
+    fs::write(
+        &cargo_lock,
+        r#"
+[[package]]
+name = "aws-lc-rs"
+version = "1.13.0"
+"#,
+    )
+    .unwrap();
+
+    let lock_findings = dep_scanner::scan_file(&cargo_lock);
+    assert_eq!(lock_findings.len(), 1);
+    assert_eq!(lock_findings[0].algorithm, "aws-lc-rs");
+    assert_eq!(lock_findings[0].package_version.as_deref(), Some("1.13.0"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_tls_scanner_rejects_malformed_ports_and_missing_ca_bundle() {
+    let bad_port = tls_scanner::scan_endpoint("example.com:notaport");
+    assert_eq!(bad_port.len(), 1);
+    assert_eq!(bad_port[0].state, AssetState::Inconclusive);
+    assert!(
+        bad_port[0]
+            .risk_level
+            .contains("Invalid Target Specification")
+    );
+
+    let zero_port = tls_scanner::scan_endpoint("example.com:0");
+    assert_eq!(zero_port.len(), 1);
+    assert_eq!(zero_port[0].state, AssetState::Inconclusive);
+
+    let missing_ca = tls_scanner::scan_endpoint_with_ca(
+        "example.com:443",
+        Some(PathBuf::from("nonexistent-ca-bundle-12345.pem").as_path()),
+    );
+    assert_eq!(missing_ca.len(), 1);
+    assert_eq!(missing_ca[0].state, AssetState::Inconclusive);
+    assert!(missing_ca[0].risk_level.contains("CA Bundle Load Failed"));
 }

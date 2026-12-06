@@ -5,12 +5,17 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// Checks if a file is a supported dependency manifest
+/// Checks if a file is a supported dependency manifest or lockfile
 pub fn is_dependency_file(path: &Path) -> bool {
     match path.file_name().and_then(|n| n.to_str()) {
         Some(name) => matches!(
             name.to_lowercase().as_str(),
-            "package.json" | "requirements.txt" | "pom.xml" | "go.mod"
+            "package.json"
+                | "requirements.txt"
+                | "pom.xml"
+                | "go.mod"
+                | "cargo.toml"
+                | "cargo.lock"
         ),
         None => false,
     }
@@ -22,6 +27,8 @@ struct DepRegexes {
     maven_artifact: Regex,
     maven_version: Regex,
     go_mod_pkg: Regex,
+    cargo_toml_dep: Regex,
+    cargo_lock_field: Regex,
 }
 
 fn get_regexes() -> &'static DepRegexes {
@@ -44,7 +51,37 @@ fn get_regexes() -> &'static DepRegexes {
             r"(?i)^(?:require\s+)?(github\.com/dgrijalva/jwt-go|golang\.org/x/crypto|github\.com/golang-jwt/jwt(?:/v\d+)?)\s+(v[^\s]+)",
         )
         .unwrap(),
+        cargo_toml_dep: Regex::new(
+            r#"(?i)^([a-z0-9_-]+)\s*=\s*(?:"([^"]+)"|\{[^}]*version\s*=\s*"([^"]+)")"#,
+        )
+        .unwrap(),
+        cargo_lock_field: Regex::new(r#"^(name|version)\s*=\s*"([^"]+)""#).unwrap(),
     })
+}
+
+fn classify_rust_crate(crate_name: &str) -> Option<(&'static str, Confidence, &'static str)> {
+    match crate_name.to_lowercase().as_str() {
+        "md5" | "md-5" | "sha1" | "sha-1" | "des" | "rc4" => Some((
+            "CRITICAL (Broken Classical Crypto Crate)",
+            Confidence::High,
+            "Implements a broken classical algorithm; verify usage and migrate to SHA-256+ / AES-GCM",
+        )),
+        "ml-kem" | "ml-dsa" | "slh-dsa" | "fips203" | "fips204" | "fips205" | "pqcrypto"
+        | "pqcrypto-mlkem" | "pqcrypto-mldsa" | "pqcrypto-kyber" | "pqcrypto-dilithium" => Some((
+            "INFO (PQC-Capable Dependency — Verify Usage)",
+            Confidence::Medium,
+            "Post-quantum cryptographic crate; confirm NIST FIPS 203/204/205 parameter sets in use",
+        )),
+        "rsa" | "ring" | "rustls" | "aws-lc-rs" | "openssl" | "native-tls" | "ed25519-dalek"
+        | "x25519-dalek" | "p256" | "p384" | "k256" | "ecdsa" | "jsonwebtoken" | "x509-parser" => {
+            Some((
+                "INFO (Crypto-Capable Dependency — Inspect Algorithm Usage)",
+                Confidence::Medium,
+                "Inspect actual configured algorithms, key exchange groups, and certificate chains",
+            ))
+        }
+        _ => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -99,7 +136,7 @@ fn make_dep_finding(
     }
 }
 
-/// Scans dependency manifests for broken or crypto-capable libraries with exact package names & versions
+/// Scans dependency manifests and lockfiles for broken or crypto-capable libraries
 pub fn scan_file(path: &Path) -> Vec<CryptoFinding> {
     let mut findings = Vec::new();
     let path_str = path.display().to_string();
@@ -131,6 +168,59 @@ pub fn scan_file(path: &Path) -> Vec<CryptoFinding> {
     let re = get_regexes();
     let lines: Vec<&str> = content.lines().collect();
 
+    if file_name == "cargo.lock" {
+        let mut current_name: Option<String> = None;
+        let mut current_ver: Option<String> = None;
+        let mut current_line = 1usize;
+
+        let flush_pkg = |name: &mut Option<String>,
+                         ver: &mut Option<String>,
+                         line_no: usize,
+                         out: &mut Vec<CryptoFinding>| {
+            if let Some(pkg) = name.take() {
+                let version = ver.take();
+                if let Some((risk, conf, note)) = classify_rust_crate(&pkg) {
+                    out.push(make_dep_finding(
+                        &path_str, "Rust", pkg, version, risk, conf, line_no, note,
+                    ));
+                }
+            } else {
+                *ver = None;
+            }
+        };
+
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed == "[[package]]" {
+                flush_pkg(
+                    &mut current_name,
+                    &mut current_ver,
+                    current_line,
+                    &mut findings,
+                );
+                current_line = idx + 1;
+                continue;
+            }
+            if let Some(cap) = re.cargo_lock_field.captures(trimmed) {
+                if &cap[1] == "name" {
+                    current_name = Some(cap[2].to_string());
+                    current_line = idx + 1;
+                } else if &cap[1] == "version" {
+                    current_ver = Some(cap[2].to_string());
+                }
+            }
+        }
+        flush_pkg(
+            &mut current_name,
+            &mut current_ver,
+            current_line,
+            &mut findings,
+        );
+        return findings;
+    }
+
+    let mut in_cargo_deps_section = false;
+
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
@@ -139,6 +229,25 @@ pub fn scan_file(path: &Path) -> Vec<CryptoFinding> {
         let line_no = idx + 1;
 
         match file_name.as_str() {
+            "cargo.toml" => {
+                if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                    let lower = trimmed.to_lowercase();
+                    in_cargo_deps_section = lower.contains("dependencies");
+                    continue;
+                }
+                if in_cargo_deps_section && let Some(cap) = re.cargo_toml_dep.captures(trimmed) {
+                    let pkg = cap[1].to_lowercase();
+                    let ver = cap
+                        .get(2)
+                        .or_else(|| cap.get(3))
+                        .map(|m| m.as_str().to_string());
+                    if let Some((risk, conf, note)) = classify_rust_crate(&pkg) {
+                        findings.push(make_dep_finding(
+                            &path_str, "Rust", pkg, ver, risk, conf, line_no, note,
+                        ));
+                    }
+                }
+            }
             "package.json" => {
                 for cap in re.node_pkg.captures_iter(trimmed) {
                     let pkg = cap[1].to_lowercase();
