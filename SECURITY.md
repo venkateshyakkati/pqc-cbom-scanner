@@ -18,7 +18,7 @@
 
 Please do **not** open a public GitHub issue for security vulnerabilities (such as secret leakage, parser panics on untrusted input, or incorrect risk suppression).
 
-Instead, report vulnerabilities via GitHub's private **Security Advisories** tab on this repository (or email `security@<your-domain>`). Include:
+Instead, report vulnerabilities via GitHub's private **Security Advisories** tab on this repository (or email `support@printastra.in`). Include:
 1. Affected version and OS.
 2. Minimal reproduction steps or sanitized test fixture.
 3. Expected vs. observed output.
